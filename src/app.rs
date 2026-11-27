@@ -1,8 +1,9 @@
 use crate::audio;
+use crate::controls;
 use crate::engine;
 use crate::events::{TranscriptEntry, TranslationMode, UiEvent};
 use crate::model;
-use crate::overlay::{self, OverlayState, SharedOverlay};
+use crate::overlay::{self, BackgroundStyle, OverlaySettings, OverlayState, SharedOverlay, TextAlign};
 use crate::settings::{self, Settings};
 use crate::theme;
 use crate::transcript;
@@ -14,8 +15,16 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const SIDE_PANEL_WIDTH: f32 = 292.0;
 const DETECTION_LABEL: &str = "Detected from the speech; re-checked every 30 s";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Translate,
+    Overlay,
+    Settings,
+    /// Only while the overlay is off: the text is shown in one place only.
+    Transcript,
+}
 
 pub struct SalinApp {
     model_path: PathBuf,
@@ -46,13 +55,12 @@ pub struct SalinApp {
     workers: Vec<JoinHandle<()>>,
     started_at: Option<Instant>,
     clipboard_notice: String,
-    settings_tab: bool,
+    tab: Tab,
     panel_right: bool,
     partial: String,
     speed_ratio: Option<f32>,
     overlay: SharedOverlay,
-    overlay_position: Option<egui::Pos2>,
-    overlay_size: egui::Vec2,
+    overlay_started: bool,
     settings_path: PathBuf,
     saved_settings: Settings,
     settings_changed_at: Option<Instant>,
@@ -117,16 +125,17 @@ impl SalinApp {
             workers: Vec::new(),
             started_at: None,
             clipboard_notice: String::new(),
-            settings_tab: false,
+            tab: Tab::Translate,
             panel_right: saved.panel_right,
             partial: String::new(),
             speed_ratio: None,
-            overlay: Arc::new(Mutex::new(OverlayState::with_settings(saved.overlay))),
-            overlay_position: saved.overlay_position.map(|[x, y]| egui::Pos2::new(x, y)),
-            overlay_size: saved
-                .overlay_size
-                .map(|[w, h]| egui::Vec2::new(w, h))
-                .unwrap_or(overlay::DEFAULT_SIZE),
+            overlay: Arc::new(Mutex::new({
+                let mut state = OverlayState::with_settings(saved.overlay.clone());
+                state.position = saved.overlay_position;
+                state.size = saved.overlay_size;
+                state
+            })),
+            overlay_started: false,
             settings_path,
             saved_settings: saved,
             settings_changed_at: None,
@@ -376,36 +385,19 @@ impl SalinApp {
         }
     }
 
-    fn language_label(&self) -> String {
-        self.languages.iter().find(|(code, _)| code == &self.manual_language)
-            .map(|(code, name)| format!("{name} ({code})"))
-            .unwrap_or_else(|| "Malay (ms)".to_owned())
+
+    fn overlay_enabled(&self) -> bool {
+        self.overlay.lock().map(|overlay| overlay.settings.enabled).unwrap_or(false)
     }
 
     fn show_top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("salin_top_bar")
-            .frame(egui::Frame::none().fill(theme::grip_fill()).inner_margin(egui::Margin::symmetric(12.0, 8.0)))
+            .frame(egui::Frame::none().fill(theme::grip_fill()).inner_margin(egui::Margin::symmetric(10.0, 6.0)))
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Salin").font(FontId::proportional(19.0)).strong());
-                    ui.label(RichText::new(env!("CARGO_PKG_VERSION")).size(11.0).color(theme::muted()));
-                    ui.separator();
-                    let status_color = if self.last_error.is_some() { Color32::from_rgb(225, 112, 102) } else if self.running { Color32::from_rgb(145, 190, 150) } else { theme::muted() };
-                    ui.label(RichText::new(&self.status).color(status_color));
+                    ui.label(RichText::new("Salin").font(FontId::proportional(17.0)).strong());
+                    ui.label(RichText::new(env!("CARGO_PKG_VERSION")).size(10.0).color(theme::muted()));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if self.running {
-                            if let Some(ratio) = self.speed_ratio {
-                                let (text, color) = if ratio <= 1.0 {
-                                    (format!("{} · {:.1}× real time", self.backend, ratio), theme::muted())
-                                } else {
-                                    (format!("{} · {:.1}× real time — too slow", self.backend, ratio), Color32::from_rgb(225, 170, 102))
-                                };
-                                ui.label(RichText::new(text).size(10.0).color(color));
-                            } else {
-                                ui.label(RichText::new(&self.backend).size(10.0).color(theme::muted()));
-                            }
-                            ui.separator();
-                        }
                         ui.label(RichText::new(format!("{}%", (self.audio_level * 100.0).round() as u32)).monospace().size(10.0).color(theme::muted()));
                         let width = (self.audio_level * 62.0).clamp(2.0, 62.0);
                         let (rect, _) = ui.allocate_exact_size(Vec2::new(64.0, 6.0), egui::Sense::hover());
@@ -415,301 +407,290 @@ impl SalinApp {
                         ui.label(RichText::new(if self.running { "LIVE" } else { "LOCAL" }).size(10.0).strong().color(theme::muted()));
                     });
                 });
-            });
-    }
-
-    fn show_side_panel(&mut self, ctx: &egui::Context) {
-        let frame = egui::Frame::none()
-            .fill(theme::panel_fill())
-            .stroke(Stroke::new(1.0, theme::panel_edge()))
-            .inner_margin(egui::Margin::same(8.0));
-
-        if self.panel_right {
-            egui::SidePanel::right("salin_side_panel")
-                .default_width(SIDE_PANEL_WIDTH)
-                .resizable(true)
-                .frame(frame)
-                .show(ctx, |ui| self.side_panel_contents(ui));
-        } else {
-            egui::SidePanel::left("salin_side_panel")
-                .default_width(SIDE_PANEL_WIDTH)
-                .resizable(true)
-                .frame(frame)
-                .show(ctx, |ui| self.side_panel_contents(ui));
-        }
-    }
-
-    fn side_panel_contents(&mut self, ui: &mut egui::Ui) {
-        // Bakal 1.2.16's side-panel pattern: compact icon-style tabs on the
-        // left, panel actions on the right, and one scrolling content area.
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            if ui.selectable_label(!self.settings_tab, "Translate").clicked() {
-                self.settings_tab = false;
-            }
-            if ui.selectable_label(self.settings_tab, "Settings").clicked() {
-                self.settings_tab = true;
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let destination = if self.panel_right { "Move panel left" } else { "Move panel right" };
-                if ui.small_button("↔").on_hover_text(destination).clicked() {
-                    self.panel_right = !self.panel_right;
-                }
-            });
-        });
-        ui.separator();
-        egui::ScrollArea::vertical()
-            .id_source(if self.settings_tab { "salin_settings_scroll" } else { "salin_translate_scroll" })
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.set_max_width(ui.available_width());
-                if self.settings_tab {
-                    self.settings_panel_content(ui);
+                let status_color = if self.last_error.is_some() {
+                    Color32::from_rgb(225, 112, 102)
+                } else if self.running {
+                    Color32::from_rgb(145, 190, 150)
                 } else {
-                    self.translate_panel_content(ui);
+                    theme::muted()
+                };
+                ui.label(RichText::new(&self.status).size(11.0).color(status_color));
+                if self.running {
+                    let (text, color) = match self.speed_ratio {
+                        Some(ratio) if ratio > 1.0 => (format!("{} · {:.1}× real time — too slow", self.backend, ratio), Color32::from_rgb(225, 170, 102)),
+                        Some(ratio) => (format!("{} · {:.1}× real time", self.backend, ratio), theme::muted()),
+                        None => (self.backend.clone(), theme::muted()),
+                    };
+                    ui.label(RichText::new(text).size(10.0).color(color));
                 }
             });
     }
 
-    fn translate_panel_content(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Translate").size(11.0).strong().color(theme::muted()));
-        egui::ComboBox::from_id_source("salin_translation_mode")
-            .selected_text(self.mode.label())
-            .width(ui.available_width())
-            .show_ui(ui, |ui| {
-                ui.selectable_value(&mut self.mode, TranslationMode::AutoNonEnglish, "Automatic");
-                ui.selectable_value(&mut self.mode, TranslationMode::AlwaysEnglish, "Always English");
-                ui.selectable_value(&mut self.mode, TranslationMode::Manual, "Manual language");
-            });
-        if self.mode == TranslationMode::Manual {
-            ui.add_space(5.0);
-            ui.label(RichText::new("Language").size(11.0).strong().color(theme::muted()));
-            egui::ComboBox::from_id_source("salin_manual_language")
-                .selected_text(self.language_label())
-                .width(ui.available_width())
-                .show_ui(ui, |ui| {
-                    for (code, name) in &self.languages {
-                        ui.selectable_value(&mut self.manual_language, code.clone(), format!("{name} ({code})"));
+    fn show_main(&mut self, ctx: &egui::Context) {
+        let overlay_on = self.overlay_enabled();
+        if overlay_on && self.tab == Tab::Transcript {
+            self.tab = Tab::Translate;
+        }
+        egui::CentralPanel::default()
+            .frame(egui::Frame::none().fill(theme::panel_fill()).inner_margin(egui::Margin::same(8.0)))
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    let mut tabs = vec![(Tab::Translate, "Translate"), (Tab::Overlay, "Overlay"), (Tab::Settings, "Settings")];
+                    if !overlay_on {
+                        tabs.push((Tab::Transcript, "Transcript"));
+                    }
+                    for (tab, name) in tabs {
+                        if ui.selectable_label(self.tab == tab, name).clicked() {
+                            self.tab = tab;
+                        }
                     }
                 });
-        }
-        ui.add_space(12.0);
-        ui.separator();
-        ui.label(RichText::new("Output").size(11.0).strong().color(theme::muted()));
+                ui.separator();
+                if let Some(error) = self.last_error.clone() {
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(56, 34, 35))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(125, 67, 68)))
+                        .inner_margin(egui::Margin::same(6.0))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(&error).size(11.0).color(Color32::from_rgb(238, 164, 156)));
+                                if ui.small_button("×").on_hover_text("Dismiss").clicked() {
+                                    self.last_error = None;
+                                }
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
+                if self.tab == Tab::Transcript {
+                    self.transcript_tab(ui);
+                    return;
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt(("salin_tab_scroll", self.tab as u8))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_max_width(ui.available_width());
+                        match self.tab {
+                            Tab::Translate => self.translate_tab(ui),
+                            Tab::Overlay => self.overlay_tab(ui),
+                            Tab::Settings => self.settings_tab(ui),
+                            Tab::Transcript => {}
+                        }
+                    });
+            });
+    }
+
+    fn model_download_block(&mut self, ui: &mut egui::Ui) {
+        controls::section_title(ui, "Speech model");
+        ui.label(RichText::new(format!("Whisper Medium is not installed ({}).", model::MODEL_SIZE_LABEL)).size(11.0));
         ui.horizontal(|ui| {
-            ui.label("Target");
+            if !self.downloading {
+                if ui.button("Download model").clicked() {
+                    self.begin_download();
+                }
+            } else if ui.button("Cancel download").clicked() {
+                self.cancel_download();
+            }
+        });
+        if self.downloading {
+            let fraction = self.download_total.map(|total| self.download_bytes as f32 / total.max(1) as f32).unwrap_or(0.0).clamp(0.0, 1.0);
+            ui.add(egui::ProgressBar::new(fraction).show_percentage().animate(true));
+            ui.label(RichText::new(format!("{} downloaded", format_bytes(self.download_bytes))).size(10.0).color(theme::muted()));
+        }
+        controls::section_divider(ui);
+    }
+
+    fn translate_tab(&mut self, ui: &mut egui::Ui) {
+        if !self.model_ready {
+            self.model_download_block(ui);
+        }
+        controls::section_title(ui, "Translate");
+        let modes = vec![
+            (TranslationMode::AutoNonEnglish, "Automatic".to_owned()),
+            (TranslationMode::AlwaysEnglish, "Always English".to_owned()),
+            (TranslationMode::Manual, "Manual language".to_owned()),
+        ];
+        controls::dropdown_row(ui, "salin_mode", "Mode", "Automatic detects the language; Manual uses the language you pick.", &mut self.mode, &modes);
+        if self.mode == TranslationMode::Manual {
+            let languages: Vec<(String, String)> = self.languages.iter().map(|(code, name)| (code.clone(), format!("{name} ({code})"))).collect();
+            controls::dropdown_row(ui, "salin_language", "Language", "The language being spoken.", &mut self.manual_language, &languages);
+        }
+        ui.horizontal(|ui| {
+            ui.label("Output");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.label(RichText::new("English").color(theme::accent()).strong());
             });
         });
-        ui.add_space(12.0);
-        ui.separator();
-        ui.label(RichText::new("Detected language").size(11.0).strong().color(theme::muted()));
+        controls::section_divider(ui);
+        controls::section_title(ui, "Detected language");
         ui.label(RichText::new(if self.detected_code.is_empty() {
             self.detected_language.clone()
         } else {
-            format!("{} ({})", self.detected_language, self.detected_code)
+            format!("{} ({})", title_case(&self.detected_language), self.detected_code)
         }).strong());
         if self.mode != TranslationMode::Manual {
             ui.label(RichText::new(DETECTION_LABEL).size(10.0).color(theme::muted()));
         }
+        if self.overlay_enabled() {
+            controls::section_divider(ui);
+            ui.label(RichText::new(format!(
+                "Subtitles are shown in the overlay. {} lines so far; Copy, TXT and SRT export them.",
+                self.entries.len()
+            )).size(10.0).color(theme::muted()));
+        }
     }
 
-    fn settings_panel_content(&mut self, ui: &mut egui::Ui) {
-        self.overlay_settings_content(ui);
-        ui.add_space(12.0);
-        ui.separator();
-        ui.label(RichText::new("Audio").size(11.0).strong().color(theme::muted()));
-        ui.horizontal(|ui| {
-            ui.label("Source");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new("System output").color(theme::muted()));
+    fn overlay_tab(&mut self, ui: &mut egui::Ui) {
+        let (mut s, families) = match self.overlay.lock() {
+            Ok(overlay) => (overlay.settings.clone(), overlay.font_families.clone()),
+            Err(_) => return,
+        };
+        let before = s.clone();
+        let d = OverlaySettings::default();
+
+        controls::section_title(ui, "Overlay");
+        ui.checkbox(&mut s.enabled, "Show subtitles over other windows");
+        ui.add_enabled_ui(s.enabled, |ui| {
+            ui.checkbox(&mut s.locked, "Lock position (clicks pass through)");
+            ui.checkbox(&mut s.show_live_line, "Show the line being spoken");
+            ui.label(RichText::new("Unlocked: drag the overlay to move it, drag its edges to resize. A small overlay shrinks the text.").size(10.0).color(theme::muted()));
+            controls::slider_percent(ui, &mut s.opacity, "Opacity", "Fades the whole overlay.", d.opacity);
+            if s.opacity < 0.05 {
+                s.opacity = 0.05;
+            }
+
+            controls::section_divider(ui);
+            controls::section_title(ui, "Text");
+            let mut fonts: Vec<(String, String)> = families.iter().map(|f| (f.clone(), f.clone())).collect();
+            if !fonts.iter().any(|(f, _)| *f == s.font_family) {
+                fonts.insert(0, (s.font_family.clone(), s.font_family.clone()));
+            }
+            controls::dropdown_row(ui, "salin_font", "Font", "Any font installed in Windows.", &mut s.font_family, &fonts);
+            controls::slider_f32(ui, &mut s.text_size, 12.0..=96.0, 1.0, "Size", " pt", "Text size. A small overlay shrinks it to fit.", d.text_size);
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut s.bold, "Bold");
+                ui.checkbox(&mut s.italic, "Italic");
             });
+            let aligns = vec![(TextAlign::Left, "Left".to_owned()), (TextAlign::Center, "Centre".to_owned()), (TextAlign::Right, "Right".to_owned())];
+            controls::dropdown_row(ui, "salin_align", "Align", "Where lines sit across the overlay.", &mut s.align, &aligns);
+            controls::color_row(ui, "Colour", "Text colour.", &mut s.text_color, d.text_color);
+            controls::slider_percent(ui, &mut s.text_alpha, "Text opacity", "0 % is invisible text.", d.text_alpha);
+            controls::color_row(ui, "Live line", "Colour of the line still being spoken.", &mut s.live_color, d.live_color);
+
+            controls::section_divider(ui);
+            controls::section_title(ui, "Background");
+            let styles = vec![
+                (BackgroundStyle::PerLine, "Box per line".to_owned()),
+                (BackgroundStyle::Block, "One box".to_owned()),
+                (BackgroundStyle::None, "None".to_owned()),
+            ];
+            controls::dropdown_row(ui, "salin_background", "Style", "A box behind each line, one behind all lines, or none.", &mut s.background, &styles);
+            controls::color_row(ui, "Colour", "Background colour.", &mut s.background_color, d.background_color);
+            controls::slider_percent(ui, &mut s.background_alpha, "Opacity", "0 % is a fully see-through background.", d.background_alpha);
+
+            controls::section_divider(ui);
+            controls::section_title(ui, "Outline and shadow");
+            controls::slider_f32(ui, &mut s.outline_width, 0.0..=8.0, 0.5, "Outline", " px", "Thickness of the edge around the letters; 0 turns it off.", d.outline_width);
+            controls::color_row(ui, "Outline colour", "Colour of the edge around the letters.", &mut s.outline_color, d.outline_color);
+            controls::slider_percent(ui, &mut s.outline_alpha, "Outline opacity", "", d.outline_alpha);
+            controls::color_row(ui, "Shadow colour", "Colour of the drop shadow.", &mut s.shadow_color, d.shadow_color);
+            controls::slider_percent(ui, &mut s.shadow_alpha, "Shadow", "Drop shadow opacity; 0 % turns it off.", d.shadow_alpha);
+
+            controls::section_divider(ui);
+            controls::section_title(ui, "Lines");
+            controls::slider_u32(ui, &mut s.max_lines, 1..=6, 1, "Lines", "", "How many finished lines are shown.", d.max_lines);
+            controls::slider_f32(ui, &mut s.hold_seconds, 2.0..=20.0, 1.0, "Keep for", " s", "How long a line stays on screen.", d.hold_seconds);
+            controls::slider_f32(ui, &mut s.line_spacing, 0.0..=30.0, 1.0, "Line gap", " px", "Space between lines.", d.line_spacing);
         });
-        ui.horizontal(|ui| {
-            ui.label("Capture");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new("All PC audio").color(theme::muted()));
+
+        if s != before {
+            if let Ok(mut overlay) = self.overlay.lock() {
+                overlay.settings = s;
+            }
+        }
+    }
+
+    fn settings_tab(&mut self, ui: &mut egui::Ui) {
+        let row = |ui: &mut egui::Ui, name: &str, value: &str| {
+            ui.horizontal(|ui| {
+                ui.label(name);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(RichText::new(value).color(theme::muted()));
+                });
             });
-        });
-        ui.add_space(12.0);
-        ui.separator();
-        ui.label(RichText::new("Engine").size(11.0).strong().color(theme::muted()));
-        ui.horizontal(|ui| {
-            ui.label("Model");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new("Whisper Medium").color(theme::muted()));
-            });
-        });
-        ui.horizontal(|ui| {
-            ui.label("Device");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let backend_text = if self.running || self.starting { self.backend.as_str() } else { "Auto" };
-                ui.label(RichText::new(backend_text).color(theme::muted()));
-            });
-        });
-        ui.horizontal(|ui| {
-            ui.label("Model");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(if self.model_ready { "Installed" } else { "Not installed" }).color(theme::muted()));
-            });
-        });
-        ui.add_space(8.0);
-        ui.separator();
+        };
+        controls::section_title(ui, "Audio");
+        row(ui, "Source", "System output");
+        row(ui, "Capture", "All PC audio");
+        controls::section_divider(ui);
+        controls::section_title(ui, "Engine");
+        row(ui, "Model", "Whisper Medium");
+        let backend = if self.running || self.starting { self.backend.clone() } else { "Auto".to_owned() };
+        row(ui, "Device", &backend);
+        row(ui, "Model file", if self.model_ready { "Installed" } else { "Not installed" });
+        if !self.model_ready {
+            controls::section_divider(ui);
+            self.model_download_block(ui);
+        }
+        controls::section_divider(ui);
         ui.label(RichText::new("Local processing · No cloud API").size(10.0).color(theme::muted()));
         ui.label(RichText::new("Audio is processed on this PC and is not uploaded.").size(10.0).color(theme::muted()));
-        ui.add_space(12.0);
-        ui.separator();
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            ui.label(RichText::new(concat!("SALIN ", env!("CARGO_PKG_VERSION"), " · WINDOWS")).size(9.0).color(theme::muted()));
-        });
+        ui.label(RichText::new(concat!("SALIN ", env!("CARGO_PKG_VERSION"), " · WINDOWS")).size(9.0).color(theme::muted()));
     }
 
-    fn show_transcript(&mut self, ctx: &egui::Context) {
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(Color32::from_rgb(21, 23, 29)).inner_margin(egui::Margin::same(16.0)))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.heading("English transcript");
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(RichText::new(format!("{} lines", self.entries.len())).size(10.0).color(theme::muted()));
-                    });
-                });
-                ui.separator();
-                if let Some(error) = &self.last_error {
-                    egui::Frame::none()
-                        .fill(Color32::from_rgb(56, 34, 35))
-                        .stroke(Stroke::new(1.0, Color32::from_rgb(125, 67, 68)))
-                        .inner_margin(egui::Margin::same(8.0))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(error).color(Color32::from_rgb(238, 164, 156)));
-                        });
-                    ui.add_space(8.0);
-                }
-
-                if !self.model_ready {
-                    ui.add_space(14.0);
-                    ui.heading("Whisper Medium is not installed");
-                    ui.label(RichText::new(format!("Salin needs the multilingual speech model ({}) for offline translation.", model::MODEL_SIZE_LABEL)).color(theme::muted()));
-                    ui.add_space(10.0);
+    fn transcript_tab(&mut self, ui: &mut egui::Ui) {
+        if self.entries.is_empty() && self.partial.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(40.0);
+                ui.label(RichText::new("English text appears here").size(15.0).strong().color(Color32::from_rgb(174, 181, 193)));
+                ui.label(RichText::new(if self.running { "Play speech in any language." } else { "Press Start, then play a video or audio." }).size(11.0).color(theme::muted()));
+            });
+            return;
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("salin_transcript_scroll")
+            .auto_shrink([false, false])
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                for entry in &self.entries {
                     ui.horizontal(|ui| {
-                        if !self.downloading {
-                            if ui.button("Download model").clicked() {
-                                self.begin_download();
-                            }
-                        } else if ui.button("Cancel download").clicked() {
-                            self.cancel_download();
-                        }
-                        ui.label(RichText::new("One-time download · about 1.53 GB").size(10.0).color(theme::muted()));
+                        ui.label(RichText::new(transcript::format_timestamp(entry.start)).monospace().size(10.0).color(theme::muted()));
+                        let source = if entry.translated { format!("{} → EN", entry.source_name) } else { "EN · original".to_owned() };
+                        ui.label(RichText::new(source).size(9.0).color(theme::accent()));
                     });
-                    if self.downloading {
-                        let fraction = self.download_total.map(|total| self.download_bytes as f32 / total.max(1) as f32).unwrap_or(0.0).clamp(0.0, 1.0);
-                        ui.add(egui::ProgressBar::new(fraction).show_percentage().animate(true));
-                        ui.label(RichText::new(format!("{} downloaded", format_bytes(self.download_bytes))).size(10.0).color(theme::muted()));
-                    }
-                    ui.add_space(14.0);
-                    ui.separator();
-                    ui.label(RichText::new("Salin will keep the audio and translation on this PC.").size(11.0).color(theme::muted()));
-                } else if self.entries.is_empty() && self.partial.is_empty() {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space(86.0);
-                        ui.label(RichText::new("English text appears here").size(18.0).strong().color(Color32::from_rgb(174, 181, 193)));
-                        ui.add_space(6.0);
-                        ui.label(RichText::new(if self.running { "Play speech in any language. Salin is listening." } else if self.starting { "Loading the translation model…" } else { "Start listening, then play a video or audio source." }).size(12.0).color(theme::muted()));
-                        ui.add_space(18.0);
-                        ui.label(RichText::new("Malay · Japanese · Spanish · Arabic · and more").size(10.0).color(theme::muted()));
-                    });
-                } else {
-                    let scroll = egui::ScrollArea::vertical()
-                        .id_source("salin_transcript_scroll")
-                        .auto_shrink([false, false])
-                        .stick_to_bottom(true)
-                        .show(ui, |ui| {
-                            for entry in &self.entries {
-                                ui.horizontal(|ui| {
-                                    ui.set_min_width(ui.available_width());
-                                    ui.label(RichText::new(transcript::format_timestamp(entry.start)).monospace().size(10.0).color(theme::muted()));
-                                    let source = if entry.translated {
-                                        format!("{} → EN", entry.source_name)
-                                    } else {
-                                        "EN · original".to_owned()
-                                    };
-                                    ui.label(RichText::new(source).size(9.0).color(theme::accent()));
-                                });
-                                ui.add_space(2.0);
-                                ui.label(RichText::new(&entry.text).size(14.0));
-                                ui.add_space(10.0);
-                                ui.separator();
-                            }
-                            if !self.partial.is_empty() {
-                                ui.label(RichText::new("listening…").size(9.0).color(theme::muted()));
-                                ui.label(RichText::new(&self.partial).size(14.0).italics().color(theme::muted()));
-                            }
-                        });
-                    let _ = scroll;
+                    ui.label(RichText::new(&entry.text).size(13.0));
+                    ui.add_space(6.0);
+                }
+                if !self.partial.is_empty() {
+                    ui.label(RichText::new(&self.partial).size(13.0).italics().color(theme::muted()));
                 }
             });
     }
 
-    fn overlay_settings_content(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("Subtitle overlay").size(11.0).strong().color(theme::muted()));
-        let Ok(mut overlay) = self.overlay.lock() else { return };
-        let settings = &mut overlay.settings;
-        ui.checkbox(&mut settings.enabled, "Show subtitles over other windows");
-        ui.add_enabled_ui(settings.enabled, |ui| {
-            ui.checkbox(&mut settings.locked, "Lock position (clicks pass through)");
-            ui.checkbox(&mut settings.show_live_line, "Show the line being spoken");
-            ui.horizontal(|ui| {
-                ui.label("Text size");
-                ui.add(egui::Slider::new(&mut settings.text_size, 16.0..=64.0).step_by(1.0));
-            });
-            ui.horizontal(|ui| {
-                ui.label("Lines");
-                ui.add(egui::Slider::new(&mut settings.max_lines, 1..=4));
-            });
-            ui.checkbox(&mut settings.background_box, "Dark box behind the text");
-            ui.horizontal(|ui| {
-                ui.label("Keep text for");
-                ui.add(egui::Slider::new(&mut settings.hold_seconds, 2.0..=20.0).step_by(1.0).suffix(" s"));
-            });
-        });
-        ui.label(RichText::new("Unlock to drag or resize the overlay; lock it so clicks reach the video.").size(10.0).color(theme::muted()));
-    }
-
-    fn show_overlay(&mut self, ctx: &egui::Context) {
+    fn show_overlay(&mut self) {
+        if !self.overlay_started {
+            overlay::start(self.overlay.clone());
+            self.overlay_started = true;
+        }
         let closed = self.overlay.lock().map(|mut overlay| overlay.take_closed_by_user()).unwrap_or(false);
         if closed {
-            self.status = "Subtitle overlay hidden; turn it back on in Settings".to_owned();
+            self.status = "Subtitle overlay hidden; turn it back on in the Overlay tab".to_owned();
         }
-        let monitor = ctx.input(|input| input.viewport().monitor_size);
-        let size = self.overlay_size;
-        let position = *self.overlay_position.get_or_insert_with(|| overlay::default_position(monitor));
-        let position = if overlay::is_on_screen(position, size, monitor) {
-            position
-        } else {
-            // Saved on a monitor that is gone: back to the bottom centre.
-            let fallback = overlay::default_position(monitor);
-            self.overlay_position = Some(fallback);
-            if let Ok(mut overlay) = self.overlay.lock() {
-                overlay.position = None;
-            }
-            fallback
-        };
-        overlay::show(ctx, &self.overlay, position, size);
     }
 
     fn current_settings(&self) -> Settings {
         let (overlay_settings, position, size) = match self.overlay.lock() {
-            Ok(overlay) => (overlay.settings, overlay.position, overlay.size),
-            Err(_) => (self.saved_settings.overlay, None, None),
+            Ok(overlay) => (overlay.settings.clone(), overlay.position, overlay.size),
+            Err(_) => (self.saved_settings.overlay.clone(), None, None),
         };
         Settings {
             mode: self.mode,
             manual_language: self.manual_language.clone(),
             panel_right: self.panel_right,
             overlay: overlay_settings,
-            overlay_position: position.or(self.overlay_position).map(|p| [p.x.round(), p.y.round()]),
-            overlay_size: size.map(|s| [s.x.round(), s.y.round()]).or(self.saved_settings.overlay_size),
+            overlay_position: position.or(self.saved_settings.overlay_position),
+            overlay_size: size.or(self.saved_settings.overlay_size),
         }
     }
 
@@ -786,12 +767,6 @@ impl SalinApp {
 }
 
 impl eframe::App for SalinApp {
-    // The subtitle overlay is cleared with the colour Windows makes
-    // transparent. The main window is fully covered by opaque panels.
-    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
-        overlay::TRANSPARENT_KEY.to_normalized_gamma_f32()
-    }
-
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.save_settings_when_changed(true);
     }
@@ -800,14 +775,14 @@ impl eframe::App for SalinApp {
         self.poll_events();
         self.join_finished_workers();
         self.show_top_bar(ctx);
-        self.show_side_panel(ctx);
         self.show_bottom_bar(ctx);
-        self.show_transcript(ctx);
-        self.show_overlay(ctx);
+        self.show_main(ctx);
+        self.show_overlay();
         self.save_settings_when_changed(false);
         ctx.request_repaint_after(Duration::from_millis(100));
     }
 }
+
 
 impl Drop for SalinApp {
     fn drop(&mut self) {

@@ -1,4 +1,13 @@
-# Salin 0.1.5 — build status
+# Salin 0.1.6 — build status
+
+## What changed in 0.1.6
+
+- The overlay is now a native Windows layered window drawn with GDI+ (`src/overlay.rs`), so text and background have real per-pixel transparency and any installed font works. No top bar: drag anywhere to move, drag the edges to resize; a dashed outline shows on hover while unlocked. New settings: overall opacity, font, bold, italic, alignment, text colour and opacity, live-line colour, background style/colour/opacity, outline width/colour/opacity, shadow colour/opacity, line gap. Boxes hug their text; a small overlay shrinks the text to fit. Settings from 0.1.5 still load.
+- Compact main window (400 × 640): one column with Translate, Overlay and Settings tabs. While the overlay is on the text is shown only there; with it off, a Transcript tab shows it.
+- `src/controls.rs`: Itsurang Bakal 1.2.16's slider row, number box, ↺ reset, dropdown and divider, ported. Every slider and dropdown uses them.
+
+Verification (laptop): `cargo test --release` 17 pass, 2 ignored (real-model test; overlay preview). The overlay drawing was checked with the off-screen preview test (default, no background with outline, one box in Georgia italic, a 320 × 70 overlay). Not checked on screen: dragging/resizing the overlay, lock click-through, the compact window's look.
+
 
 ## What changed in 0.1.5
 

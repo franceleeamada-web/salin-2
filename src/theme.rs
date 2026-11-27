@@ -71,7 +71,6 @@ pub fn apply(ctx: &egui::Context) {
 }
 
 pub fn panel_fill() -> Color32 { PANEL_FILL }
-pub fn panel_edge() -> Color32 { PANEL_EDGE }
 pub fn grip_fill() -> Color32 { GRIP_FILL }
 pub fn accent() -> Color32 { ACCENT }
 pub fn muted() -> Color32 { MUTED }

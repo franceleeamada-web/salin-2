@@ -1,4 +1,4 @@
-# Salin 0.1.5
+# Salin 0.1.6
 
 A standalone Windows desktop app that listens to PC playback audio (YouTube, videos, anything your PC plays) and shows live English subtitles over your screen, translated locally.
 
@@ -9,7 +9,9 @@ A standalone Windows desktop app that listens to PC playback audio (YouTube, vid
 - Three modes: **Automatic** (detect the source language; translate non-English speech to English and transcribe English speech), **Always English** (always use Whisper's English translation task), and **Manual language**.
 - The destination is English. Malay (`ms`) is included in Whisper's multilingual language set.
 - English transcript with timestamps, Copy, TXT export and SRT export.
-- **Subtitle overlay**: a see-through, always-on-top subtitle bar at the bottom of the screen, outside the Salin window. Unlocked, it can be dragged and resized; locked, clicks pass through to the video. Text size, number of lines, background and how long text stays are set in Settings → Subtitle overlay.
+- **Subtitle overlay**: a see-through, always-on-top subtitle window at the bottom of the screen, outside the Salin window, with no title bar. Unlocked: drag anywhere on it to move it, drag its edges to resize (a dashed outline shows while the mouse is over it). Locked: clicks pass through to the video. The Overlay tab sets overall opacity; font (any installed Windows font), size, bold, italic, alignment, text colour and opacity; live-line colour; background style (box per line, one box, none), colour and opacity; outline width, colour and opacity; shadow colour and opacity; number of lines, how long text stays and line gap. Each box hugs its own text, and when the overlay is too small for its lines the text shrinks to fit.
+- **Compact window**: one narrow column with Translate, Overlay and Settings tabs. While the overlay is on, the text appears only there (Copy, TXT and SRT still export everything); with the overlay off, a Transcript tab shows it.
+- All sliders, number boxes and dropdowns are Itsurang Bakal's controls (‹ track ›, number box with mouse wheel, ↺ reset).
 - A live line shows the phrase being spoken while it is still being translated (only when the PC is fast enough; see below).
 - No cloud speech service. Once the model is downloaded, the audio capture and translation run locally.
 - Main window based on Bakal 1.2.16: a compact tab row, dockable/resizable side panel that moves left or right, and a central transcript area. It follows Bakal’s square corners, dark panel colors, compact spacing, raised buttons, sunken controls and low-profile scrollbars.

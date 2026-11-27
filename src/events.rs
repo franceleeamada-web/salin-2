@@ -8,16 +8,6 @@ pub enum TranslationMode {
     Manual,
 }
 
-impl TranslationMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::AutoNonEnglish => "Automatic",
-            Self::AlwaysEnglish => "Always English",
-            Self::Manual => "Manual",
-        }
-    }
-}
-
 #[derive(Clone, Debug)]
 pub struct TranscriptEntry {
     pub start: Duration,

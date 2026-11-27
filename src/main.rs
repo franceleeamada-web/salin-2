@@ -3,6 +3,7 @@
 
 mod app;
 mod audio;
+mod controls;
 mod engine;
 mod events;
 mod model;
@@ -47,8 +48,8 @@ fn run() -> Result<()> {
     let model_path = model::model_path(&model_dir);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1040.0, 720.0])
-            .with_min_inner_size([760.0, 500.0]),
+            .with_inner_size([400.0, 640.0])
+            .with_min_inner_size([340.0, 420.0]),
         ..Default::default()
     };
 
