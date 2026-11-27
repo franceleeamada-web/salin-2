@@ -6,15 +6,17 @@ mod model;
 mod theme;
 mod transcript;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use eframe::egui;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn main() -> Result<()> {
-    let data_dir = salin_data_dir();
-    std::fs::create_dir_all(data_dir.join("models"))?;
+    let app_dir = salin_data_dir()?;
+    let model_dir = app_dir.join("models");
+    std::fs::create_dir_all(&model_dir)
+        .with_context(|| format!("could not create the model folder at {}", model_dir.display()))?;
 
-    let model_path = data_dir.join("models").join("ggml-medium.bin");
+    let model_path = model_dir.join("ggml-medium.bin");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1040.0, 720.0])
@@ -23,11 +25,11 @@ fn main() -> Result<()> {
     };
 
     eframe::run_native(
-        "Salin 0.1.0",
+        "Salin 0.1.1",
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
-            Box::new(app::SalinApp::new(model_path, data_dir))
+            Box::new(app::SalinApp::new(model_path, app_dir))
         }),
     )
     .map_err(|e| anyhow::anyhow!("Salin could not start: {e}"))?;
@@ -35,20 +37,64 @@ fn main() -> Result<()> {
     Ok(())
 }
 
-fn salin_data_dir() -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-            return PathBuf::from(local).join("Salin");
-        }
-    }
-
-    dirs_fallback()
+// Cargo places the executable in target/debug or target/release. In that
+// case, use the project/install root two directories above the executable.
+// For a portable Salin.exe placed directly in a folder, use that folder.
+fn salin_data_dir() -> Result<PathBuf> {
+    let executable = std::env::current_exe().context("could not locate Salin.exe")?;
+    app_root_from_executable(&executable)
 }
 
-fn dirs_fallback() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
-        .join(".salin")
+fn app_root_from_executable(executable: &Path) -> Result<PathBuf> {
+    let executable_dir = executable
+        .parent()
+        .context("Salin.exe does not have a parent directory")?;
+
+    let directory_name = executable_dir
+        .file_name()
+        .map(|name| name.to_string_lossy());
+    let parent_name = executable_dir
+        .parent()
+        .and_then(Path::file_name)
+        .map(|name| name.to_string_lossy());
+
+    let is_cargo_output = directory_name
+        .as_deref()
+        .is_some_and(|name| name.eq_ignore_ascii_case("release") || name.eq_ignore_ascii_case("debug"))
+        && parent_name
+            .as_deref()
+            .is_some_and(|name| name.eq_ignore_ascii_case("target"));
+
+    if is_cargo_output {
+        executable_dir
+            .parent()
+            .and_then(Path::parent)
+            .map(Path::to_path_buf)
+            .context("could not resolve Salin's project/install folder from target output")
+    } else {
+        Ok(executable_dir.to_path_buf())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cargo_release_executable_uses_install_root() {
+        let executable = PathBuf::from("E:/dev/programs/Salin/target/release/salin.exe");
+        assert_eq!(
+            app_root_from_executable(&executable).unwrap(),
+            PathBuf::from("E:/dev/programs/Salin")
+        );
+    }
+
+    #[test]
+    fn portable_executable_uses_its_own_folder() {
+        let executable = PathBuf::from("E:/dev/programs/Salin/salin.exe");
+        assert_eq!(
+            app_root_from_executable(&executable).unwrap(),
+            PathBuf::from("E:/dev/programs/Salin")
+        );
+    }
 }
