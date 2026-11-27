@@ -29,6 +29,14 @@ function Invoke-CargoBuild([string]$CargoArguments, [string]$VcVars) {
 
 Set-Location $ProjectRoot
 
+# Bakal's installer places its Cargo-installed applications in this directory.
+# Prefer the same Rust toolchain location when building Salin.
+$KnownRustCargoBin = 'E:\dev\toolchains\Rust\cargo\bin'
+if (Test-Path (Join-Path $KnownRustCargoBin 'cargo.exe')) {
+    $env:PATH = $KnownRustCargoBin + ';' + $env:PATH
+    Write-Host "Using the existing Rust toolchain: $KnownRustCargoBin" -ForegroundColor Green
+}
+
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
     throw 'Rust/Cargo was not found. Install Rust from https://rustup.rs, reopen PowerShell, and run this script again.'
 }
@@ -36,7 +44,15 @@ if (-not (Get-Command rustc -ErrorAction SilentlyContinue)) {
     throw 'rustc was not found. Reopen PowerShell after installing Rust, then run this script again.'
 }
 
-$rustVersion = (& rustc --version 2>&1 | Out-String).Trim()
+$cargoCommand = Get-Command cargo.exe -ErrorAction SilentlyContinue
+$rustcCommand = Get-Command rustc.exe -ErrorAction SilentlyContinue
+if (-not $cargoCommand -or -not $rustcCommand) {
+    throw "Rust was not found. Salin checked the existing Bakal toolchain at $KnownRustCargoBin and the current PATH. Make sure cargo.exe and rustc.exe are available."
+}
+Write-Host "Cargo: $($cargoCommand.Source)" -ForegroundColor Green
+Write-Host "Rust:  $($rustcCommand.Source)" -ForegroundColor Green
+
+$rustVersion = (& $rustcCommand.Source --version 2>&1 | Out-String).Trim()
 if ($rustVersion -notmatch 'rustc 1\.(\d+)') {
     throw "Could not read the Rust version: $rustVersion"
 }
@@ -45,8 +61,14 @@ if ([int]$Matches[1] -lt 85) {
 }
 
 $vcVars = Find-VisualStudioVcVars
-if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue) -and -not $vcVars) {
-    throw 'The Microsoft C++ build tools were not found. Install Visual Studio 2022 Build Tools with the Desktop development with C++ workload, then run this script again.'
+$clCommand = Get-Command cl.exe -ErrorAction SilentlyContinue
+if (-not $clCommand -and -not $vcVars) {
+    throw 'The existing Visual Studio C++ Build Tools could not be located. Salin checked cl.exe on PATH and Visual Studio through vswhere.exe.'
+}
+if ($vcVars) {
+    Write-Host "Visual Studio C++ tools: $vcVars" -ForegroundColor Green
+} elseif ($clCommand) {
+    Write-Host "Visual Studio C++ compiler: $($clCommand.Source)" -ForegroundColor Green
 }
 
 $cmake = Get-Command cmake.exe -ErrorAction SilentlyContinue
@@ -54,15 +76,22 @@ if (-not $cmake -and $env:ProgramFiles) {
     $cmakePath = Join-Path $env:ProgramFiles 'CMake\bin\cmake.exe'
     if (Test-Path $cmakePath) { $env:PATH = (Split-Path $cmakePath) + ';' + $env:PATH }
 }
-if (-not (Get-Command cmake.exe -ErrorAction SilentlyContinue)) {
-    throw 'CMake was not found. Install CMake for Windows, make sure cmake.exe is on PATH, and run this script again.'
+$cmakeCommand = Get-Command cmake.exe -ErrorAction SilentlyContinue
+if (-not $cmakeCommand) {
+    throw "CMake was not found. Salin checked PATH and $($env:ProgramFiles)\CMake\bin\cmake.exe."
 }
+Write-Host "CMake: $($cmakeCommand.Source)" -ForegroundColor Green
 
 $cudaAvailable = $false
 if ($env:CUDA_PATH -and (Test-Path (Join-Path $env:CUDA_PATH 'bin\nvcc.exe'))) {
     $cudaAvailable = $true
-} elseif (Get-Command nvcc.exe -ErrorAction SilentlyContinue) {
-    $cudaAvailable = $true
+    Write-Host "CUDA Toolkit: $env:CUDA_PATH" -ForegroundColor Green
+} else {
+    $nvccCommand = Get-Command nvcc.exe -ErrorAction SilentlyContinue
+    if ($nvccCommand) {
+        $cudaAvailable = $true
+        Write-Host "CUDA compiler: $($nvccCommand.Source)" -ForegroundColor Green
+    }
 }
 
 $buildExit = 1
