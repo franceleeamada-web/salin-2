@@ -25,11 +25,11 @@ fn main() -> Result<()> {
     };
 
     eframe::run_native(
-        "Salin 0.1.2",
+        "Salin 0.1.3",
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
-            Box::new(app::SalinApp::new(model_path, app_dir))
+            Ok(Box::new(app::SalinApp::new(model_path, app_dir)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("Salin could not start: {e}"))?;
