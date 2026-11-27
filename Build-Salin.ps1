@@ -86,5 +86,5 @@ $exe = Join-Path $ProjectRoot 'target\release\salin.exe'
 if (-not (Test-Path $exe)) {
     throw "Cargo reported success, but the executable was not found at $exe"
 }
-Write-Host "`nSalin 0.1.0 built successfully: $exe" -ForegroundColor Green
+Write-Host "`nSalin 0.1.1 built successfully: $exe" -ForegroundColor Green
 Write-Host 'Run Salin.exe or use the Start Menu shortcut created by Install-Salin.ps1.'
