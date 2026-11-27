@@ -38,6 +38,6 @@ foreach ($shortcutPath in @(
     $shortcut.Save()
 }
 
-Write-Host "`nSalin 0.1.0 installed to $installRoot" -ForegroundColor Green
+Write-Host "`nSalin 0.1.1 installed to $installRoot" -ForegroundColor Green
 Write-Host 'Start Menu and Desktop shortcuts were created.'
 if (-not $NoLaunch) { Start-Process -FilePath $exe -WorkingDirectory $installRoot }
