@@ -1,4 +1,4 @@
-# Salin 0.1.2
+# Salin 0.1.3
 
 A standalone Windows desktop app that listens to PC playback audio and produces an English transcript locally.
 
