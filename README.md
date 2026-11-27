@@ -1,4 +1,4 @@
-# Salin 0.1.1
+# Salin 0.1.2
 
 A standalone Windows desktop app that listens to PC playback audio and produces an English transcript locally.
 
@@ -31,6 +31,7 @@ A standalone Windows desktop app that listens to PC playback audio and produces 
 - Windows 10 or 11, 64-bit.
 - Rust 1.85 or newer (edition 2024).
 - Visual Studio 2022 Build Tools with **Desktop development with C++**.
+- The **C++ Clang tools for Windows** optional component (provides `libclang.dll` for Whisper binding generation).
 - CMake available on `PATH`.
 - CUDA Toolkit and `nvcc` for the optional CUDA build. `Build-Salin.ps1` tries CUDA first when available; if that build fails, it retries the CPU build.
 
