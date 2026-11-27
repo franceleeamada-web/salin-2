@@ -50,6 +50,7 @@ pub struct SalinApp {
 
 impl SalinApp {
     pub fn new(model_path: PathBuf, data_dir: PathBuf) -> Self {
+        let model_ready = model::model_is_ready(&model_path);
         let model_dir = data_dir.join("models");
         let (events_tx, events_rx) = mpsc::channel();
         let mut languages = Vec::new();
@@ -60,7 +61,7 @@ impl SalinApp {
         }
         languages.sort_by(|a, b| a.1.cmp(&b.1));
         Self {
-            model_ready: model::model_is_ready(&model_path),
+            model_ready,
             model_path,
             model_dir,
             events_tx,
@@ -74,7 +75,7 @@ impl SalinApp {
             manual_language: "ms".to_owned(),
             languages,
             entries: Vec::new(),
-            status: if model::model_is_ready(&model_path) {
+            status: if model_ready {
                 "Ready".to_owned()
             } else {
                 "Whisper Medium model needs to be installed".to_owned()
@@ -331,7 +332,7 @@ impl SalinApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Salin").font(FontId::proportional(19.0)).strong());
-                    ui.label(RichText::new("0.1.0").size(11.0).color(theme::muted()));
+                    ui.label(RichText::new("0.1.3").size(11.0).color(theme::muted()));
                     ui.separator();
                     let status_color = if self.last_error.is_some() { Color32::from_rgb(225, 112, 102) } else if self.running { Color32::from_rgb(145, 190, 150) } else { theme::muted() };
                     ui.label(RichText::new(&self.status).color(status_color));
@@ -490,7 +491,7 @@ impl SalinApp {
         ui.add_space(12.0);
         ui.separator();
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            ui.label(RichText::new("SALIN 0.1.2 · WINDOWS").size(9.0).color(theme::muted()));
+            ui.label(RichText::new("SALIN 0.1.3 · WINDOWS").size(9.0).color(theme::muted()));
         });
     }
 
