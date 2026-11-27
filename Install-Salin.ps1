@@ -19,6 +19,8 @@ if ($sourceFull -ne $installFull) {
     if ($copyCode -gt 7) { throw "Could not copy Salin source files (robocopy exit code $copyCode)." }
 }
 
+New-Item -ItemType Directory -Path (Join-Path $installRoot 'models') -Force | Out-Null
+
 $buildScript = Join-Path $installRoot 'Build-Salin.ps1'
 & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $buildScript
 if ($LASTEXITCODE -ne 0) { throw 'Salin did not build. The source is installed; fix the build prerequisite reported above and run Build-Salin.ps1 again.' }
