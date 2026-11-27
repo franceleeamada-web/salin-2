@@ -3,8 +3,6 @@ $ProjectRoot = $PSScriptRoot
 $programFilesX86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
 
 function Find-VisualStudioVcVars {
-    if (Get-Command cl.exe -ErrorAction SilentlyContinue) { return $null }
-
     $vswhere = Join-Path $programFilesX86 'Microsoft Visual Studio\Installer\vswhere.exe'
     if (-not (Test-Path $vswhere)) { return $null }
 
