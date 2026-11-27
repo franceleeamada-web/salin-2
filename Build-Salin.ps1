@@ -37,13 +37,6 @@ if (Test-Path (Join-Path $KnownRustCargoBin 'cargo.exe')) {
     Write-Host "Using the existing Rust toolchain: $KnownRustCargoBin" -ForegroundColor Green
 }
 
-if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-    throw 'Rust/Cargo was not found. Install Rust from https://rustup.rs, reopen PowerShell, and run this script again.'
-}
-if (-not (Get-Command rustc -ErrorAction SilentlyContinue)) {
-    throw 'rustc was not found. Reopen PowerShell after installing Rust, then run this script again.'
-}
-
 $cargoCommand = Get-Command cargo.exe -ErrorAction SilentlyContinue
 $rustcCommand = Get-Command rustc.exe -ErrorAction SilentlyContinue
 if (-not $cargoCommand -or -not $rustcCommand) {
