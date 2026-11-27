@@ -1,4 +1,4 @@
-# Salin 0.1.0 — build status
+# Salin 0.1.3 — build status
 
 ## Included in this source milestone
 
@@ -9,29 +9,44 @@
 - English transcript with timestamps, Copy, TXT and SRT export.
 - One-time model download with SHA-256 verification.
 - PowerShell build, install, launch and uninstall scripts.
+- Build script detects the Visual Studio x64 Clang runtime and avoids selecting an ARM64 libclang.dll for the x86_64 Windows target.
 
 ## Verification status
 
-- Reviewed the Whisper Rust API and WASAPI 0.27 API signatures against their current crate documentation.
-- Confirmed the pinned Whisper Medium download URL and SHA-256 against the upstream Hugging Face model file.
-- Corrected the manual-language lookup to handle `get_lang_id` returning `Option<i32>`.
-- Corrected `WaveFormat::new` to pass `SampleType::Float` by value as required by WASAPI 0.27. Added same-thread COM apartment cleanup after the capture objects are released.
-- Reduced the audio queue to a bounded 12-second backlog so slow inference cannot build an unbounded delay.
-- **Not compiled or run:** this build environment does not have Cargo/Rust installed and is not a Windows runtime. No Windows executable is included. Build and live audio capture still need validation on the target Windows PC.
+- The Windows build passed the whisper-rs-sys binding-generation stage after the Visual Studio Clang component was installed and the x64 library was selected.
+- The first application compilation exposed three Rust source errors. Version 0.1.3 corrects:
+  - WASAPI 0.27 initialize_mta() returns an HRESULT; it is checked as an HRESULT rather than treated as a Rust Result.
+  - eframe 0.29's application-creator closure must return Ok(Box<dyn App>).
+  - The model-ready flag is computed before the model path is moved into the app structure.
+- **Not yet verified:** the complete 0.1.3 Windows build, CUDA backend, first launch, live audio capture, model download and transcription. A successful compile has not yet been reported.
 
-## Windows build
+## Windows build requirements
 
-The installer builds the program locally using `cargo build --release` (no `--locked`). Requirements: Rust 1.85+, Visual Studio 2022 C++ Build Tools, CMake, and optionally the CUDA Toolkit for the NVIDIA build.
+- Windows 10 or 11, 64-bit.
+- Rust 1.85 or newer (edition 2024).
+- Visual Studio 2022 Build Tools with **Desktop development with C++**.
+- The **C++ Clang tools for Windows** optional component, including the x64 libclang.dll runtime.
+- CMake available on PATH or bundled with Visual Studio.
+- CUDA Toolkit and nvcc for the optional NVIDIA CUDA build. The build script tries CUDA first when available and retries with the CPU backend if the CUDA build fails.
+
+Build using cargo build --release through Build-Salin.ps1; the script does not use --locked.
 
 ## Known first-milestone limits
 
-- Translation is chunk-based, not true simultaneous/streaming translation. The first output arrives after an audio window has accumulated and been processed.
-- Capture listens to the default system playback mix, not an individual app.
-- Whisper Medium runs in CUDA mode only when Salin is compiled with its `cuda` feature; otherwise it uses CPU.
-- No floating overlay, app-specific capture, file-import transcription, speaker labeling, or SeamlessStreaming backend yet.
+- **Whisper is chunk-based, not simultaneous/zero-delay speech translation.** Salin processes overlapping 8-second audio windows, advancing 6 seconds at a time.
+- Automatic language detection may be uncertain with very short, noisy, musical or mixed-language clips.
+- Capture listens to the default Windows playback mix, not an individual application.
+- The Whisper Medium model is downloaded separately; it is not included in the repository.
+- CUDA is optional. CPU inference remains the fallback.
+- No floating subtitle overlay, per-application capture, imported media-file transcription, speaker identification or SeamlessStreaming backend yet.
 
-## Installation destination
+## Installation and local files
 
-- Default program installation folder: `E:\dev\programs\Salin`.
-- The large Whisper model and per-user application data remain under `%LOCALAPPDATA%\Salin` so they are separate from the program files.
-- `Install-Salin.ps1` and `Uninstall-Salin.ps1` both accept `-InstallRoot` if the installation folder is changed later.
+- Program: E:\dev\programs\Salin
+- Whisper model: E:\dev\programs\Salin\models\ggml-medium.bin
+- The model is stored in the models folder beside the application, separate from the source/build files.
+- Normal uninstall preserves models; Uninstall-Salin.ps1 -RemoveModel removes it too.
+
+## License
+
+Salin's original source is MIT licensed. Third-party dependencies and the Whisper model retain their own licenses. See THIRD_PARTY.md.
