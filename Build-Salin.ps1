@@ -64,14 +64,28 @@ if ($vcVars) {
     Write-Host "Visual Studio C++ compiler: $($clCommand.Source)" -ForegroundColor Green
 }
 
-$cmake = Get-Command cmake.exe -ErrorAction SilentlyContinue
-if (-not $cmake -and $env:ProgramFiles) {
-    $cmakePath = Join-Path $env:ProgramFiles 'CMake\bin\cmake.exe'
-    if (Test-Path $cmakePath) { $env:PATH = (Split-Path $cmakePath) + ';' + $env:PATH }
-}
 $cmakeCommand = Get-Command cmake.exe -ErrorAction SilentlyContinue
+if (-not $cmakeCommand -and $env:ProgramFiles) {
+    $cmakePath = Join-Path $env:ProgramFiles 'CMake\bin\cmake.exe'
+    if (Test-Path $cmakePath) {
+        $env:PATH = (Split-Path $cmakePath) + ';' + $env:PATH
+        $cmakeCommand = Get-Command cmake.exe -ErrorAction SilentlyContinue
+    }
+}
+
+# Visual Studio may install its own CMake copy even when standalone CMake
+# is not installed in Program Files or registered on PATH.
+if (-not $cmakeCommand -and $vcVars) {
+    $vsInstallRoot = (Get-Item $vcVars).Directory.Parent.Parent.Parent.FullName
+    $vsCMakePath = Join-Path $vsInstallRoot 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
+    if (Test-Path $vsCMakePath) {
+        $env:PATH = (Split-Path $vsCMakePath) + ';' + $env:PATH
+        $cmakeCommand = Get-Command cmake.exe -ErrorAction SilentlyContinue
+    }
+}
+
 if (-not $cmakeCommand) {
-    throw "CMake was not found. Salin checked PATH and $($env:ProgramFiles)\CMake\bin\cmake.exe."
+    throw "CMake was not found. Salin checked PATH, $($env:ProgramFiles)\CMake\bin\cmake.exe, and the detected Visual Studio installation's bundled CMake."
 }
 Write-Host "CMake: $($cmakeCommand.Source)" -ForegroundColor Green
 
