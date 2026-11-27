@@ -25,7 +25,7 @@ fn main() -> Result<()> {
     };
 
     eframe::run_native(
-        "Salin 0.1.1",
+        "Salin 0.1.2",
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
