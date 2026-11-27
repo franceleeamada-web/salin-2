@@ -1,4 +1,4 @@
-# Salin 0.1.0
+# Salin 0.1.1
 
 A standalone Windows desktop app that listens to PC playback audio and produces an English transcript locally.
 
@@ -14,16 +14,16 @@ A standalone Windows desktop app that listens to PC playback audio and produces 
 
 ## Install on Windows 10/11
 
-1. Put `Salin-0.1.0.zip` and `Install-Salin-FromZip.ps1` in `B:\Downloads`.
-2. Run this one command in PowerShell:
+1. Open the Salin source/repository folder in PowerShell.
+2. Run:
 
    ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File B:\Downloads\Install-Salin-FromZip.ps1
+   powershell -NoProfile -ExecutionPolicy Bypass -File .\Install-Salin.ps1
    ```
 
    The default program folder is `E:\dev\programs\Salin`. To choose another folder, add `-InstallRoot 'D:\Apps\Salin'`.
 
-3. The script extracts the ZIP, copies the source to `E:\dev\programs\Salin`, builds it there and creates Start Menu and Desktop shortcuts. You can override the destination with `-InstallRoot` on the installer command. The source ZIP does not contain a prebuilt EXE; the installer compiles Salin on your PC.
+3. The installer copies the source files to the install folder when needed, builds Salin there and creates Start Menu and Desktop shortcuts. The source project does not include a prebuilt EXE; the installer compiles Salin on your PC.
 4. The first launch offers a one-time Whisper Medium model download (about 1.53 GB). The file is SHA-256 verified before installation.
 
 ## Build requirements
@@ -41,15 +41,16 @@ To rebuild after changing source files, run `Build-Salin.ps1` from the installed
 - **Whisper is chunk-based, not simultaneous speech translation.** Salin processes overlapping 8-second audio windows, advancing 6 seconds at a time. There is a delay before the first translated text appears, and speed depends on the GPU/CPU and the audio.
 - The Automatic mode uses Whisper's own language detector and a confidence threshold. Very short, noisy, musical or mixed-language clips may be uncertain or misclassified.
 - The current capture source is the default Windows playback device. It captures the system mix, not one chosen application, and may include notification sounds or other audio playing at the same time.
-- The model is downloaded separately from the application ZIP. The source project does not include a 1.53 GB model file.
+- The model is downloaded separately from the application source. The project does not include the 1.53 GB model file.
 - CUDA is optional. A CPU build is used when the CUDA Toolkit is not available or the CUDA build cannot complete.
 - This milestone does not yet include a floating subtitle overlay, per-application capture, imported video/audio file transcription, speaker identification, or a SeamlessStreaming backend.
 
 ## Local files
 
 - Program: `E:\dev\programs\Salin`
-- Model and app data: `%LOCALAPPDATA%\Salin\models\ggml-medium.bin`
-- Uninstall the program and keep the model: run `Uninstall-Salin.ps1`.
+- Whisper model: `E:\dev\programs\Salin\models\ggml-medium.bin`
+- The model is stored in the `models` folder beside Salin's project/install root, not in `%LOCALAPPDATA%`.
+- Uninstall the program and keep the model: run `Uninstall-Salin.ps1`. The script removes the application files but preserves the `models` folder.
 - Remove the model too: run `Uninstall-Salin.ps1 -RemoveModel`.
 
 ## License
