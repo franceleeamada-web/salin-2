@@ -490,7 +490,7 @@ impl SalinApp {
         ui.add_space(12.0);
         ui.separator();
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            ui.label(RichText::new("SALIN 0.1.0 · WINDOWS").size(9.0).color(theme::muted()));
+            ui.label(RichText::new("SALIN 0.1.1 · WINDOWS").size(9.0).color(theme::muted()));
         });
     }
 
