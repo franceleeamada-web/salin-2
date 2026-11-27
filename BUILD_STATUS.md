@@ -1,4 +1,15 @@
-# Salin 0.1.4 — build status
+# Salin 0.1.5 — build status
+
+## What changed in 0.1.5
+
+- Settings are saved in `settings.json` (mode, Manual language, panel side, overlay options, overlay position and size). See README → Settings.
+- Auto builder like Bakal's and Lalim's: `watch.bat`, `build.bat`, `auto_build.ps1`, `sync_version.ps1`. It also creates the Desktop and Start Menu shortcuts after a successful build. These files are in Git (Franz may move them to `.gitignore` later).
+- No console window: release builds are Windows GUI programs. A startup failure is shown in a message box.
+- `Uninstall-Salin.ps1` keeps `settings.json`, never deletes the source or `.git` of a Git checkout, stops when Salin is running, and refuses a folder that is not Salin's.
+- The version shown by the app, the installer and the build script comes from `Cargo.toml`.
+
+Verification (laptop): `cargo test --release` 15 pass, 1 ignored (the real-model test). `build.bat` built Salin, synced the version and created both shortcuts. `watch.bat`'s loop built on a touch of `target\.build_trigger`. `Uninstall-Salin.ps1` tested on throwaway folders (Git checkout, plain install, unrelated folder). Not tested: a GitHub Desktop pull triggering a build, and the settings save/restore in the running app (only the unit tests for load/save, defaults and damaged files).
+
 
 ## What changed in 0.1.4
 

@@ -1,9 +1,13 @@
+// Release builds are GUI programs: no console window opens beside Salin.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 mod app;
 mod audio;
 mod engine;
 mod events;
 mod model;
 mod overlay;
+mod settings;
 mod theme;
 mod transcript;
 
@@ -11,7 +15,30 @@ use anyhow::{Context, Result};
 use eframe::egui;
 use std::path::{Path, PathBuf};
 
-fn main() -> Result<()> {
+fn main() {
+    if let Err(error) = run() {
+        // Without a console, a startup failure would vanish; show it.
+        show_startup_error(&format!("{error:#}"));
+        std::process::exit(1);
+    }
+}
+
+#[cfg(windows)]
+fn show_startup_error(message: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    let text: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    let title: Vec<u16> = "Salin could not start".encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONERROR);
+    }
+}
+
+#[cfg(not(windows))]
+fn show_startup_error(message: &str) {
+    eprintln!("Salin could not start: {message}");
+}
+
+fn run() -> Result<()> {
     let app_dir = salin_data_dir()?;
     let model_dir = app_dir.join("models");
     std::fs::create_dir_all(&model_dir)
@@ -26,14 +53,14 @@ fn main() -> Result<()> {
     };
 
     eframe::run_native(
-        "Salin 0.1.4",
+        concat!("Salin ", env!("CARGO_PKG_VERSION")),
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
             Ok(Box::new(app::SalinApp::new(model_path, app_dir)))
         }),
     )
-    .map_err(|e| anyhow::anyhow!("Salin could not start: {e}"))?;
+    .map_err(|e| anyhow::anyhow!("the window could not be opened: {e}"))?;
 
     Ok(())
 }

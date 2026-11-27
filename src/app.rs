@@ -3,6 +3,7 @@ use crate::engine;
 use crate::events::{TranscriptEntry, TranslationMode, UiEvent};
 use crate::model;
 use crate::overlay::{self, OverlayState, SharedOverlay};
+use crate::settings::{self, Settings};
 use crate::theme;
 use crate::transcript;
 use eframe::egui::{self, Align, Color32, FontId, Layout, RichText, Stroke, Vec2};
@@ -51,11 +52,29 @@ pub struct SalinApp {
     speed_ratio: Option<f32>,
     overlay: SharedOverlay,
     overlay_position: Option<egui::Pos2>,
+    overlay_size: egui::Vec2,
+    settings_path: PathBuf,
+    saved_settings: Settings,
+    settings_changed_at: Option<Instant>,
+    /// The last save failed with this message; shown once, retried on the
+    /// next change.
+    settings_save_error: Option<String>,
 }
 
 impl SalinApp {
     pub fn new(model_path: PathBuf, data_dir: PathBuf) -> Self {
         let model_ready = model::model_is_ready(&model_path);
+        let settings_path = settings::settings_path(&data_dir);
+        let (saved, settings_problem) = match settings::load(&settings_path) {
+            settings::Loaded::Ok(saved) => (saved, None),
+            settings::Loaded::Missing => (Settings::default(), None),
+            settings::Loaded::Damaged { error, kept_as } => {
+                let kept = kept_as
+                    .map(|path| format!(" The old file was kept as {}.", path.display()))
+                    .unwrap_or_else(|| " The old file could not be copied aside.".to_owned());
+                (Settings::default(), Some(format!("Settings could not be loaded, so the defaults are used: {error}.{kept}")))
+            }
+        };
         let model_dir = data_dir.join("models");
         let (events_tx, events_rx) = mpsc::channel();
         let mut languages = Vec::new();
@@ -76,8 +95,8 @@ impl SalinApp {
             download_handle: None,
             download_bytes: 0,
             download_total: None,
-            mode: TranslationMode::AutoNonEnglish,
-            manual_language: "ms".to_owned(),
+            mode: saved.mode,
+            manual_language: saved.manual_language.clone(),
             languages,
             entries: Vec::new(),
             status: if model_ready {
@@ -85,7 +104,7 @@ impl SalinApp {
             } else {
                 "Whisper Medium model needs to be installed".to_owned()
             },
-            last_error: None,
+            last_error: settings_problem,
             detected_language: "Not detected".to_owned(),
             detected_code: String::new(),
             detected_confidence: 0.0,
@@ -99,11 +118,19 @@ impl SalinApp {
             started_at: None,
             clipboard_notice: String::new(),
             settings_tab: false,
-            panel_right: false,
+            panel_right: saved.panel_right,
             partial: String::new(),
             speed_ratio: None,
-            overlay: Arc::new(Mutex::new(OverlayState::default())),
-            overlay_position: None,
+            overlay: Arc::new(Mutex::new(OverlayState::with_settings(saved.overlay))),
+            overlay_position: saved.overlay_position.map(|[x, y]| egui::Pos2::new(x, y)),
+            overlay_size: saved
+                .overlay_size
+                .map(|[w, h]| egui::Vec2::new(w, h))
+                .unwrap_or(overlay::DEFAULT_SIZE),
+            settings_path,
+            saved_settings: saved,
+            settings_changed_at: None,
+            settings_save_error: None,
         }
     }
 
@@ -361,7 +388,7 @@ impl SalinApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Salin").font(FontId::proportional(19.0)).strong());
-                    ui.label(RichText::new("0.1.4").size(11.0).color(theme::muted()));
+                    ui.label(RichText::new(env!("CARGO_PKG_VERSION")).size(11.0).color(theme::muted()));
                     ui.separator();
                     let status_color = if self.last_error.is_some() { Color32::from_rgb(225, 112, 102) } else if self.running { Color32::from_rgb(145, 190, 150) } else { theme::muted() };
                     ui.label(RichText::new(&self.status).color(status_color));
@@ -534,7 +561,7 @@ impl SalinApp {
         ui.add_space(12.0);
         ui.separator();
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            ui.label(RichText::new("SALIN 0.1.4 · WINDOWS").size(9.0).color(theme::muted()));
+            ui.label(RichText::new(concat!("SALIN ", env!("CARGO_PKG_VERSION"), " · WINDOWS")).size(9.0).color(theme::muted()));
         });
     }
 
@@ -654,10 +681,67 @@ impl SalinApp {
         if closed {
             self.status = "Subtitle overlay hidden; turn it back on in Settings".to_owned();
         }
-        let position = *self
-            .overlay_position
-            .get_or_insert_with(|| overlay::default_position(ctx.input(|input| input.viewport().monitor_size)));
-        overlay::show(ctx, &self.overlay, position);
+        let monitor = ctx.input(|input| input.viewport().monitor_size);
+        let size = self.overlay_size;
+        let position = *self.overlay_position.get_or_insert_with(|| overlay::default_position(monitor));
+        let position = if overlay::is_on_screen(position, size, monitor) {
+            position
+        } else {
+            // Saved on a monitor that is gone: back to the bottom centre.
+            let fallback = overlay::default_position(monitor);
+            self.overlay_position = Some(fallback);
+            if let Ok(mut overlay) = self.overlay.lock() {
+                overlay.position = None;
+            }
+            fallback
+        };
+        overlay::show(ctx, &self.overlay, position, size);
+    }
+
+    fn current_settings(&self) -> Settings {
+        let (overlay_settings, position, size) = match self.overlay.lock() {
+            Ok(overlay) => (overlay.settings, overlay.position, overlay.size),
+            Err(_) => (self.saved_settings.overlay, None, None),
+        };
+        Settings {
+            mode: self.mode,
+            manual_language: self.manual_language.clone(),
+            panel_right: self.panel_right,
+            overlay: overlay_settings,
+            overlay_position: position.or(self.overlay_position).map(|p| [p.x.round(), p.y.round()]),
+            overlay_size: size.map(|s| [s.x.round(), s.y.round()]).or(self.saved_settings.overlay_size),
+        }
+    }
+
+    /// Saves one second after the last change, so dragging a slider or the
+    /// overlay writes the file once.
+    fn save_settings_when_changed(&mut self, force: bool) {
+        let current = self.current_settings();
+        if current == self.saved_settings {
+            self.settings_changed_at = None;
+            return;
+        }
+        let changed_at = *self.settings_changed_at.get_or_insert_with(Instant::now);
+        if !force && changed_at.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        match settings::save(&self.settings_path, &current) {
+            Ok(()) => {
+                self.settings_save_error = None;
+                self.saved_settings = current;
+                self.settings_changed_at = None;
+            }
+            Err(error) => {
+                let message = format!("Settings were not saved: {error:#}");
+                if self.settings_save_error.as_deref() != Some(message.as_str()) {
+                    self.last_error = Some(message.clone());
+                    self.settings_save_error = Some(message);
+                }
+                // Try again after the next change instead of every frame.
+                self.saved_settings = current;
+                self.settings_changed_at = None;
+            }
+        }
     }
 
     fn show_bottom_bar(&mut self, ctx: &egui::Context) {
@@ -708,6 +792,10 @@ impl eframe::App for SalinApp {
         overlay::TRANSPARENT_KEY.to_normalized_gamma_f32()
     }
 
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_settings_when_changed(true);
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events();
         self.join_finished_workers();
@@ -716,12 +804,14 @@ impl eframe::App for SalinApp {
         self.show_bottom_bar(ctx);
         self.show_transcript(ctx);
         self.show_overlay(ctx);
+        self.save_settings_when_changed(false);
         ctx.request_repaint_after(Duration::from_millis(100));
     }
 }
 
 impl Drop for SalinApp {
     fn drop(&mut self) {
+        self.save_settings_when_changed(true);
         self.download_cancel.store(true, Ordering::Relaxed);
         if let Some(stop) = &self.stop_flag {
             stop.store(true, Ordering::Relaxed);

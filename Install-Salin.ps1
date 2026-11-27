@@ -40,6 +40,7 @@ foreach ($shortcutPath in @(
     $shortcut.Save()
 }
 
-Write-Host "`nSalin 0.1.4 installed to $installRoot" -ForegroundColor Green
+$salinVersion = ([regex]'(?m)^version\s*=\s*"([^"]+)"').Match((Get-Content (Join-Path $installRoot 'Cargo.toml') -Raw)).Groups[1].Value
+Write-Host "`nSalin $salinVersion installed to $installRoot" -ForegroundColor Green
 Write-Host 'Start Menu and Desktop shortcuts were created.'
 if (-not $NoLaunch) { Start-Process -FilePath $exe -WorkingDirectory $installRoot }

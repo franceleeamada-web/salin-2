@@ -1,4 +1,4 @@
-# Salin 0.1.4
+# Salin 0.1.5
 
 A standalone Windows desktop app that listens to PC playback audio (YouTube, videos, anything your PC plays) and shows live English subtitles over your screen, translated locally.
 
@@ -28,6 +28,19 @@ A standalone Windows desktop app that listens to PC playback audio (YouTube, vid
 3. The installer copies the source files to the install folder when needed, builds Salin there and creates Start Menu and Desktop shortcuts. The source project does not include a prebuilt EXE; the installer compiles Salin on your PC.
 4. The first launch offers a one-time Whisper Medium model download (about 1.53 GB). The file is SHA-256 verified before installation.
 
+## Auto build (same as Bakal and Lalim)
+
+- `watch.bat`: start it and leave it minimized. It builds only when `target\.build_trigger` changes (an AI touches it when a task is done) or when GitHub Desktop pulls (`.git\ORIG_HEAD` changes). Every build is logged to `target\build.log`.
+- `build.bat`: one build now, the same way.
+- Before each build, `sync_version.ps1` sets the version in `Cargo.toml` to the branch's number (or a `vX.Y.Z` tag at HEAD); on `main` it leaves it alone. The app shows the version from `Cargo.toml`.
+- The old `salin.exe` is renamed to `salin.exe.old.<random>` first, so the build works while Salin is open; if the build fails, the old one is put back.
+- The build runs `Build-Salin.ps1` (Visual Studio tools, libclang, CUDA first, CPU fallback).
+- After a successful build, the Desktop and Start Menu `Salin` shortcuts are created if missing. They run `target\release\salin.exe`.
+
+## Settings
+
+Salin remembers the translation mode, the Manual language, the panel side, every overlay option, and where the overlay is and how big it is. They are saved in `settings.json` next to the `models` folder, one second after a change and when Salin closes. A damaged file is copied to `settings.damaged.json` and the defaults are used; Salin says so in the window. An overlay saved on a monitor that is no longer connected goes back to the bottom centre.
+
 ## Build requirements
 
 - Windows 10 or 11, 64-bit.
@@ -47,7 +60,6 @@ To rebuild after changing source files, run `Build-Salin.ps1` from the installed
 - The current capture source is the default Windows playback device. It captures the system mix, not one chosen application, and may include notification sounds or other audio playing at the same time.
 - The model is downloaded separately from the application source. The project does not include the 1.53 GB model file.
 - CUDA is optional. A CPU build is used when the CUDA Toolkit is not available or the CUDA build cannot complete.
-- Overlay settings are not saved between launches yet.
 - This milestone does not yet include per-application capture, imported video/audio file transcription, speaker identification, or a SeamlessStreaming backend.
 
 ## Local files
@@ -55,8 +67,10 @@ To rebuild after changing source files, run `Build-Salin.ps1` from the installed
 - Program: `E:\dev\programs\Salin`
 - Whisper model: `E:\dev\programs\Salin\models\ggml-medium.bin`
 - The model is stored in the `models` folder beside Salin's project/install root, not in `%LOCALAPPDATA%`.
-- Uninstall the program and keep the model: run `Uninstall-Salin.ps1`. The script removes the application files but preserves the `models` folder.
-- Remove the model too: run `Uninstall-Salin.ps1 -RemoveModel`.
+- Uninstall and keep the model and settings: run `Uninstall-Salin.ps1`. It removes the shortcuts and the application files and keeps `models` and `settings.json`.
+- Remove the model and settings too: run `Uninstall-Salin.ps1 -RemoveModel`.
+- When the folder is a Git repository (it has `.git`), the script never deletes the source or `.git`: it removes the shortcuts and the build output (`target`), plus the model and settings with `-RemoveModel`.
+- The script stops if Salin is running, or if the folder does not look like Salin's.
 
 ## License
 

@@ -8,3 +8,6 @@ build-cuda.log
 build-cpu.log
 build-cuda-vs.log
 *.zip
+settings.json
+settings.json.tmp
+settings.damaged.json

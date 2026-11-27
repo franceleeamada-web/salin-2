@@ -13,7 +13,8 @@ pub const TRANSPARENT_KEY: Color32 = Color32::from_rgb(1, 1, 1);
 const PANEL_DARK: Color32 = Color32::from_rgb(16, 17, 21);
 const EDGE: Color32 = Color32::from_rgb(120, 124, 135);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct OverlaySettings {
     pub enabled: bool,
     pub text_size: f32,
@@ -47,11 +48,19 @@ pub struct OverlayState {
     lines: VecDeque<(String, Instant)>,
     partial: String,
     closed_by_user: bool,
+    /// Where the overlay window is now (screen points), read from the
+    /// window itself so moves and resizes are remembered.
+    pub position: Option<Pos2>,
+    pub size: Option<Vec2>,
 }
 
 pub type SharedOverlay = Arc<Mutex<OverlayState>>;
 
 impl OverlayState {
+    pub fn with_settings(settings: OverlaySettings) -> Self {
+        Self { settings, ..Self::default() }
+    }
+
     pub fn push_line(&mut self, text: &str) {
         self.lines.push_back((text.to_owned(), Instant::now()));
         while self.lines.len() > 6 {
@@ -89,7 +98,7 @@ impl OverlayState {
     }
 }
 
-pub fn show(ctx: &egui::Context, shared: &SharedOverlay, position: Pos2) {
+pub fn show(ctx: &egui::Context, shared: &SharedOverlay, position: Pos2, size: Vec2) {
     let settings = match shared.lock() {
         Ok(state) => state.settings,
         Err(_) => return,
@@ -103,7 +112,7 @@ pub fn show(ctx: &egui::Context, shared: &SharedOverlay, position: Pos2) {
         .with_always_on_top()
         .with_taskbar(false)
         .with_resizable(true)
-        .with_inner_size(DEFAULT_SIZE)
+        .with_inner_size(size)
         .with_min_inner_size([320.0, 60.0])
         .with_position(position)
         .with_mouse_passthrough(settings.locked);
@@ -122,6 +131,13 @@ fn draw(ctx: &egui::Context, shared: &SharedOverlay) {
     }
     let settings = state.settings;
     let (finals, partial) = state.visible_lines();
+    let (outer, inner) = ctx.input(|input| (input.viewport().outer_rect, input.viewport().inner_rect));
+    if let Some(outer) = outer {
+        state.position = Some(outer.min);
+    }
+    if let Some(inner) = inner {
+        state.size = Some(inner.size());
+    }
     drop(state);
 
     #[cfg(windows)]
@@ -218,6 +234,30 @@ mod windows_color_key {
             let key = TRANSPARENT_KEY.r() as u32 | (TRANSPARENT_KEY.g() as u32) << 8 | (TRANSPARENT_KEY.b() as u32) << 16;
             SetLayeredWindowAttributes(hwnd, key, 255, LWA_COLORKEY);
         }
+    }
+}
+
+/// True when a window at this position and size would be at least partly on
+/// a connected monitor (it may be off-screen after a monitor was unplugged).
+pub fn is_on_screen(position: Pos2, size: Vec2, monitor: Option<Vec2>) -> bool {
+    #[cfg(windows)]
+    {
+        let _ = monitor;
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromRect};
+        // The move bar along the top must be reachable.
+        let rect = RECT {
+            left: position.x as i32,
+            top: position.y as i32,
+            right: (position.x + size.x) as i32,
+            bottom: (position.y + 22.0) as i32,
+        };
+        !unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONULL) }.is_null()
+    }
+    #[cfg(not(windows))]
+    {
+        let monitor = monitor.unwrap_or(Vec2::new(1920.0, 1080.0));
+        position.x + size.x > 0.0 && position.y >= 0.0 && position.x < monitor.x && position.y < monitor.y
     }
 }
 

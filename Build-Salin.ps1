@@ -288,7 +288,8 @@ if (-not (Test-Path $exe)) {
     throw "Cargo reported success, but the executable was not found at $exe"
 }
 Write-Host ''
-Write-Host "Salin 0.1.4 built successfully: $exe" -ForegroundColor Green
+$salinVersion = ([regex]'(?m)^version\s*=\s*"([^"]+)"').Match((Get-Content (Join-Path $ProjectRoot 'Cargo.toml') -Raw)).Groups[1].Value
+Write-Host "Salin $salinVersion built successfully: $exe" -ForegroundColor Green
 if ($builtWithCuda) {
     Write-Host 'Backend: NVIDIA CUDA' -ForegroundColor Green
 } else {
