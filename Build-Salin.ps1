@@ -1,10 +1,11 @@
 $ErrorActionPreference = 'Stop'
 $ProjectRoot = $PSScriptRoot
+$programFilesX86 = [Environment]::GetEnvironmentVariable('ProgramFiles(x86)')
 
 function Find-VisualStudioVcVars {
     if (Get-Command cl.exe -ErrorAction SilentlyContinue) { return $null }
 
-    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    $vswhere = Join-Path $programFilesX86 'Microsoft Visual Studio\Installer\vswhere.exe'
     if (-not (Test-Path $vswhere)) { return $null }
 
     $vsRoot = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
@@ -15,19 +16,95 @@ function Find-VisualStudioVcVars {
     return $null
 }
 
-function Invoke-CargoBuild([string]$CargoArguments, [string]$VcVars) {
-    Write-Host "`nBuilding Salin: cargo $CargoArguments" -ForegroundColor Cyan
-    if ($VcVars) {
-        $command = 'call "' + $VcVars + '" >nul && cargo ' + $CargoArguments
-        & $env:ComSpec /d /c $command
-    } else {
-        $cargoArgs = $CargoArguments -split '\s+'
-        & cargo @cargoArgs
+function Find-LibClang([string]$VisualStudioRoot) {
+    $candidateFiles = @()
+
+    if ($env:LIBCLANG_PATH) {
+        if (Test-Path -LiteralPath $env:LIBCLANG_PATH -PathType Leaf) {
+            $candidateFiles += $env:LIBCLANG_PATH
+        } else {
+            $candidateFiles += (Join-Path $env:LIBCLANG_PATH 'libclang.dll')
+            $candidateFiles += (Join-Path $env:LIBCLANG_PATH 'clang.dll')
+        }
     }
-    return $LASTEXITCODE
+
+    if ($VisualStudioRoot) {
+        foreach ($relativePath in @(
+            'VC\Tools\Llvm\x64\bin',
+            'VC\Tools\Llvm\bin'
+        )) {
+            $directory = Join-Path $VisualStudioRoot $relativePath
+            $candidateFiles += (Join-Path $directory 'libclang.dll')
+            $candidateFiles += (Join-Path $directory 'clang.dll')
+        }
+    }
+
+    foreach ($programFilesRoot in @($env:ProgramFiles, $programFilesX86)) {
+        if ($programFilesRoot) {
+            $llvmBin = Join-Path $programFilesRoot 'LLVM\bin'
+            $candidateFiles += (Join-Path $llvmBin 'libclang.dll')
+            $candidateFiles += (Join-Path $llvmBin 'clang.dll')
+        }
+    }
+
+    $clangCommand = Get-Command clang.exe -ErrorAction SilentlyContinue
+    if ($clangCommand) {
+        $clangBin = Split-Path -Parent $clangCommand.Source
+        $candidateFiles += (Join-Path $clangBin 'libclang.dll')
+        $candidateFiles += (Join-Path $clangBin 'clang.dll')
+    }
+
+    foreach ($candidate in $candidateFiles) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+            return (Resolve-Path -LiteralPath $candidate).Path
+        }
+    }
+
+    return $null
+}
+
+function Invoke-CargoBuild([string]$CargoArguments, [string]$VcVars) {
+    Write-Host ''
+    Write-Host "Building Salin: cargo $CargoArguments" -ForegroundColor Cyan
+
+    $isCudaBuild = $CargoArguments -match '--features\s+cuda'
+    $hadCudaFlags = Test-Path Env:CMAKE_CUDA_FLAGS
+    $previousCudaFlags = $env:CMAKE_CUDA_FLAGS
+
+    try {
+        if ($isCudaBuild) {
+            # whisper-rs-sys 0.15.0 adds GCC's -fPIC option unconditionally.
+            # It is not a valid MSVC host-compiler flag on Windows.
+            # CMake already receives GGML's position-independent-code setting.
+            $env:CMAKE_CUDA_FLAGS = ''
+            Write-Host 'Using Windows-compatible CUDA host flags (omitting the upstream GCC-only -fPIC flag).' -ForegroundColor Yellow
+        }
+
+        if ($VcVars) {
+            $command = 'call "' + $VcVars + '" >nul && cargo ' + $CargoArguments
+            & $env:ComSpec /d /c $command
+        } else {
+            $cargoArgs = $CargoArguments -split '\s+'
+            & cargo @cargoArgs
+        }
+
+        return $LASTEXITCODE
+    } finally {
+        if ($hadCudaFlags) {
+            $env:CMAKE_CUDA_FLAGS = $previousCudaFlags
+        } else {
+            Remove-Item Env:CMAKE_CUDA_FLAGS -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 Set-Location $ProjectRoot
+
+# The bundled whisper-rs-sys bindings are not safe to reuse for this MSVC
+# target. Salin must generate bindings using the Windows libclang runtime.
+if (Test-Path Env:WHISPER_DONT_GENERATE_BINDINGS) {
+    throw 'WHISPER_DONT_GENERATE_BINDINGS is set. Remove it before building Salin; the bundled bindings are not compatible with this Windows/MSVC build.'
+}
 
 # Bakal's installer places its Cargo-installed applications in this directory.
 # Prefer the same Rust toolchain location when building Salin.
@@ -58,11 +135,32 @@ $clCommand = Get-Command cl.exe -ErrorAction SilentlyContinue
 if (-not $clCommand -and -not $vcVars) {
     throw 'The existing Visual Studio C++ Build Tools could not be located. Salin checked cl.exe on PATH and Visual Studio through vswhere.exe.'
 }
+
+$vsInstallRoot = $null
 if ($vcVars) {
+    $vsInstallRoot = (Get-Item $vcVars).Directory.Parent.Parent.Parent.FullName
     Write-Host "Visual Studio C++ tools: $vcVars" -ForegroundColor Green
 } elseif ($clCommand) {
     Write-Host "Visual Studio C++ compiler: $($clCommand.Source)" -ForegroundColor Green
 }
+
+$libClangFile = Find-LibClang $vsInstallRoot
+if (-not $libClangFile) {
+    throw @"
+The whisper-rs dependency requires libclang.dll to generate Windows bindings, but Salin could not find libclang.dll or clang.dll.
+
+Checked:
+- LIBCLANG_PATH, when configured
+- The detected Visual Studio Build Tools LLVM folders
+- C:\Program Files\LLVM\bin
+- C:\Program Files (x86)\LLVM\bin
+- The folder containing clang.exe, when clang.exe is on PATH
+
+Add the 'C++ Clang tools for Windows' optional component to the existing Visual Studio 2022 Build Tools installation, or point LIBCLANG_PATH to the folder containing libclang.dll. This is one missing Visual Studio component; Rust, MSVC, CMake, and CUDA do not need to be reinstalled.
+"@
+}
+$env:LIBCLANG_PATH = Split-Path -Parent $libClangFile
+Write-Host "Clang library: $libClangFile" -ForegroundColor Green
 
 $cmakeCommand = Get-Command cmake.exe -ErrorAction SilentlyContinue
 if (-not $cmakeCommand -and $env:ProgramFiles) {
@@ -75,8 +173,7 @@ if (-not $cmakeCommand -and $env:ProgramFiles) {
 
 # Visual Studio may install its own CMake copy even when standalone CMake
 # is not installed in Program Files or registered on PATH.
-if (-not $cmakeCommand -and $vcVars) {
-    $vsInstallRoot = (Get-Item $vcVars).Directory.Parent.Parent.Parent.FullName
+if (-not $cmakeCommand -and $vsInstallRoot) {
     $vsCMakePath = Join-Path $vsInstallRoot 'Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin\cmake.exe'
     if (Test-Path $vsCMakePath) {
         $env:PATH = (Split-Path $vsCMakePath) + ';' + $env:PATH
@@ -122,5 +219,6 @@ $exe = Join-Path $ProjectRoot 'target\release\salin.exe'
 if (-not (Test-Path $exe)) {
     throw "Cargo reported success, but the executable was not found at $exe"
 }
-Write-Host "`nSalin 0.1.1 built successfully: $exe" -ForegroundColor Green
+Write-Host ''
+Write-Host "Salin 0.1.2 built successfully: $exe" -ForegroundColor Green
 Write-Host 'Run Salin.exe or use the Start Menu shortcut created by Install-Salin.ps1.'
