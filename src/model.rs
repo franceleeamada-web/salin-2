@@ -50,7 +50,7 @@ fn download_model(destination: &Path, events: &Sender<UiEvent>, cancel: &AtomicB
 
     let temporary = destination.with_extension("bin.download");
     let client = reqwest::blocking::Client::builder()
-        .user_agent("Salin/0.1.0")
+        .user_agent("Salin/0.1.1")
         .build()
         .context("could not initialize the download client")?;
     let mut response = client
