@@ -1,5 +1,5 @@
 use crate::events::UiEvent;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::SyncSender;
@@ -16,7 +16,13 @@ pub fn run_system_loopback(
 ) -> Result<()> {
     use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat, initialize_mta};
 
-    initialize_mta().map_err(|error| anyhow::anyhow!("could not initialize Windows audio: {error:?}"))?;
+    let com_result = initialize_mta();
+    if com_result.is_err() {
+        anyhow::bail!(
+            "could not initialize Windows audio (HRESULT 0x{:08X})",
+            com_result.0 as u32
+        );
+    }
     struct ComApartmentGuard;
     impl Drop for ComApartmentGuard {
         fn drop(&mut self) {
@@ -110,6 +116,6 @@ pub fn run_system_loopback(
     _audio_tx: SyncSender<Vec<f32>>,
     _events: mpsc::Sender<UiEvent>,
 ) -> Result<()> {
-    bail!("Salin's system-audio capture currently requires Windows 10 or 11")
+    anyhow::bail!("Salin's system-audio capture currently requires Windows 10 or 11")
 }
 
