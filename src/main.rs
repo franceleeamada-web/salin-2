@@ -16,7 +16,7 @@ fn main() -> Result<()> {
     std::fs::create_dir_all(&model_dir)
         .with_context(|| format!("could not create the model folder at {}", model_dir.display()))?;
 
-    let model_path = model_dir.join("ggml-medium.bin");
+    let model_path = model::model_path(&model_dir);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1040.0, 720.0])
