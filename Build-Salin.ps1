@@ -17,15 +17,8 @@ function Find-VisualStudioVcVars {
 function Find-LibClang([string]$VisualStudioRoot) {
     $candidateFiles = @()
 
-    if ($env:LIBCLANG_PATH) {
-        if (Test-Path -LiteralPath $env:LIBCLANG_PATH -PathType Leaf) {
-            $candidateFiles += $env:LIBCLANG_PATH
-        } else {
-            $candidateFiles += (Join-Path $env:LIBCLANG_PATH 'libclang.dll')
-            $candidateFiles += (Join-Path $env:LIBCLANG_PATH 'clang.dll')
-        }
-    }
-
+    # Prefer the Visual Studio x64 compiler library. Do not accidentally load
+    # the ARM64 DLL on an x86_64 Rust target.
     if ($VisualStudioRoot) {
         foreach ($relativePath in @(
             'VC\Tools\Llvm\x64\bin',
@@ -34,6 +27,15 @@ function Find-LibClang([string]$VisualStudioRoot) {
             $directory = Join-Path $VisualStudioRoot $relativePath
             $candidateFiles += (Join-Path $directory 'libclang.dll')
             $candidateFiles += (Join-Path $directory 'clang.dll')
+        }
+    }
+
+    if ($env:LIBCLANG_PATH) {
+        if (Test-Path -LiteralPath $env:LIBCLANG_PATH -PathType Leaf) {
+            $candidateFiles += $env:LIBCLANG_PATH
+        } else {
+            $candidateFiles += (Join-Path $env:LIBCLANG_PATH 'libclang.dll')
+            $candidateFiles += (Join-Path $env:LIBCLANG_PATH 'clang.dll')
         }
     }
 
@@ -53,14 +55,15 @@ function Find-LibClang([string]$VisualStudioRoot) {
     }
 
     foreach ($candidate in $candidateFiles) {
-        if ($candidate -and (Test-Path -LiteralPath $candidate -PathType Leaf)) {
+        if (-not $candidate) { continue }
+        if ($candidate -match '(?i)[\\/]ARM64[\\/]') { continue }
+        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
             return (Resolve-Path -LiteralPath $candidate).Path
         }
     }
 
     return $null
 }
-
 function Invoke-CargoBuild([string]$CargoArguments, [string]$VcVars) {
     Write-Host ''
     Write-Host "Building Salin: cargo $CargoArguments" -ForegroundColor Cyan
@@ -218,5 +221,5 @@ if (-not (Test-Path $exe)) {
     throw "Cargo reported success, but the executable was not found at $exe"
 }
 Write-Host ''
-Write-Host "Salin 0.1.2 built successfully: $exe" -ForegroundColor Green
+Write-Host "Salin 0.1.3 built successfully: $exe" -ForegroundColor Green
 Write-Host 'Run Salin.exe or use the Start Menu shortcut created by Install-Salin.ps1.'
