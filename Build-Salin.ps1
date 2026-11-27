@@ -64,33 +64,40 @@ function Find-LibClang([string]$VisualStudioRoot) {
 
     return $null
 }
-function Invoke-CargoBuild([string]$CargoArguments, [string]$VcVars) {
+function Invoke-CargoBuild([string]$CargoArguments, [string]$VcVars, [string]$LogFile, [string]$Generator = '') {
     Write-Host ''
     Write-Host "Building Salin: cargo $CargoArguments" -ForegroundColor Cyan
 
     $isCudaBuild = $CargoArguments -match '--features\s+cuda'
     $hadCudaFlags = Test-Path Env:CMAKE_CUDA_FLAGS
     $previousCudaFlags = $env:CMAKE_CUDA_FLAGS
+    if ($Generator) {
+        $env:CMAKE_GENERATOR = $Generator
+        Write-Host "CMake generator: $Generator" -ForegroundColor Yellow
+    }
 
     try {
         if ($isCudaBuild) {
-            # whisper-rs-sys 0.15.0 adds GCC's -fPIC option unconditionally.
-            # It is not a valid MSVC host-compiler flag on Windows.
-            # CMake already receives GGML's position-independent-code setting.
-            $env:CMAKE_CUDA_FLAGS = ''
-            Write-Host 'Using Windows-compatible CUDA host flags (omitting the upstream GCC-only -fPIC flag).' -ForegroundColor Yellow
+            # whisper-rs-sys 0.15.0 passes CMAKE_CUDA_FLAGS=-Xcompiler=-fPIC,
+            # a GCC-only option that MSVC rejects. Its build script forwards
+            # every CMAKE_* environment variable after its own defines, so a
+            # non-empty value here replaces it. (Assigning '' would delete the
+            # variable in PowerShell and leave -fPIC in place.)
+            $env:CMAKE_CUDA_FLAGS = '-Xcompiler=/utf-8'
+            Write-Host 'Using Windows-compatible CUDA host flags (replacing the upstream GCC-only -fPIC flag).' -ForegroundColor Yellow
         }
 
+        # stderr is merged inside cmd.exe so PowerShell does not treat
+        # compiler messages as errors; the full output is also kept in a log.
+        $command = 'cargo ' + $CargoArguments + ' 2>&1'
         if ($VcVars) {
-            $command = 'call "' + $VcVars + '" >nul && cargo ' + $CargoArguments
-            & $env:ComSpec /d /c $command
-        } else {
-            $cargoArgs = $CargoArguments -split '\s+'
-            & cargo @cargoArgs
+            $command = 'call "' + $VcVars + '" >nul && ' + $command
         }
+        & $env:ComSpec /d /c $command | Tee-Object -FilePath $LogFile | Out-Host
 
         return $LASTEXITCODE
     } finally {
+        Remove-Item Env:CMAKE_GENERATOR -ErrorAction SilentlyContinue
         if ($hadCudaFlags) {
             $env:CMAKE_CUDA_FLAGS = $previousCudaFlags
         } else {
@@ -195,21 +202,81 @@ if ($env:CUDA_PATH -and (Test-Path (Join-Path $env:CUDA_PATH 'bin\nvcc.exe'))) {
     $nvccCommand = Get-Command nvcc.exe -ErrorAction SilentlyContinue
     if ($nvccCommand) {
         $cudaAvailable = $true
+        # whisper-rs-sys reads CUDA_PATH to find the CUDA libraries and stops
+        # with a panic when it is missing.
+        $env:CUDA_PATH = Split-Path -Parent (Split-Path -Parent $nvccCommand.Source)
         Write-Host "CUDA compiler: $($nvccCommand.Source)" -ForegroundColor Green
+        Write-Host "CUDA_PATH set to $env:CUDA_PATH" -ForegroundColor Green
     }
 }
+if (-not $cudaAvailable) {
+    Write-Warning 'No CUDA Toolkit (nvcc.exe) was found. Salin will be built for the CPU only, which is too slow for live translation with Whisper Medium.'
+}
+
+# cmake-rs (used by whisper-rs-sys) replaces CMake's Release compiler flags
+# with its own when it uses the Visual Studio generator, and strips /O2. The
+# whisper/ggml C++ code was then built without optimisation, which makes
+# CPU inference many times slower. whisper-rs-sys forwards CMAKE_*
+# environment variables, and cmake-rs leaves variables that are already
+# defined alone.
+$env:CMAKE_C_FLAGS_RELEASE = '-nologo -MD -Brepro -W0 /O2 /Ob2 /DNDEBUG'
+$env:CMAKE_CXX_FLAGS_RELEASE = '/utf-8 -nologo -MD -Brepro -W0 /O2 /Ob2 /DNDEBUG'
+$flagsMarker = Join-Path $ProjectRoot 'target\salin-whisper-flags.txt'
+$flagsValue = "$env:CMAKE_C_FLAGS_RELEASE|$env:CMAKE_CXX_FLAGS_RELEASE"
+if (-not (Test-Path $flagsMarker) -or (Get-Content $flagsMarker -Raw).Trim() -ne $flagsValue) {
+    # Cargo does not notice these variables changing, so rebuild whisper once.
+    Write-Host 'Rebuilding the Whisper library with optimisation enabled (one time).' -ForegroundColor Yellow
+    & $env:ComSpec /d /c 'cargo clean --release -p whisper-rs-sys 2>&1' | Out-Host
+    New-Item -ItemType Directory -Path (Split-Path $flagsMarker) -Force | Out-Null
+    Set-Content -Path $flagsMarker -Value $flagsValue
+}
+
+$cudaLog = Join-Path $ProjectRoot 'build-cuda.log'
+$cpuLog = Join-Path $ProjectRoot 'build-cpu.log'
+$builtWithCuda = $false
 
 $buildExit = 1
+function Clear-WhisperBuild {
+    # CMake refuses to reuse a build folder made by a different generator.
+    & $env:ComSpec /d /c 'cargo clean --release -p whisper-rs-sys 2>&1' | Out-Host
+}
+
+$ninjaDir = $null
+if ($vsInstallRoot) {
+    $candidate = Join-Path $vsInstallRoot 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja'
+    if (Test-Path (Join-Path $candidate 'ninja.exe')) { $ninjaDir = $candidate }
+}
+if (-not $ninjaDir) {
+    $ninjaCommand = Get-Command ninja.exe -ErrorAction SilentlyContinue
+    if ($ninjaCommand) { $ninjaDir = Split-Path -Parent $ninjaCommand.Source }
+}
+
 if ($cudaAvailable) {
     Write-Host 'CUDA toolkit detected. Trying an NVIDIA CUDA build first.' -ForegroundColor Green
-    $buildExit = Invoke-CargoBuild 'build --release --features cuda' $vcVars
+    $buildExit = Invoke-CargoBuild 'build --release --features cuda' $vcVars $cudaLog
+    if ($buildExit -ne 0 -and $ninjaDir) {
+        # The Visual Studio generator needs CUDA's Visual Studio integration,
+        # which is missing when CUDA was installed before the Build Tools.
+        # Ninja calls nvcc directly and does not need it.
+        Write-Warning "The CUDA build with the Visual Studio generator failed (log: $cudaLog). Retrying CUDA with Ninja."
+        Copy-Item $cudaLog (Join-Path $ProjectRoot 'build-cuda-vs.log') -Force
+        $env:PATH = $ninjaDir + ';' + $env:PATH
+        Clear-WhisperBuild
+        $buildExit = Invoke-CargoBuild 'build --release --features cuda' $vcVars $cudaLog 'Ninja'
+        Clear-WhisperBuild
+    }
     if ($buildExit -ne 0) {
-        Write-Warning 'The CUDA build did not complete. Retrying with the CPU backend.'
+        Write-Host ''
+        Write-Host '----- Last lines of the failed CUDA build -----' -ForegroundColor Red
+        Get-Content $cudaLog -Tail 40 | Out-Host
+        Write-Warning "The CUDA build failed (full log: $cudaLog). Retrying with the CPU backend."
+    } else {
+        $builtWithCuda = $true
     }
 }
 
 if (-not $cudaAvailable -or $buildExit -ne 0) {
-    $buildExit = Invoke-CargoBuild 'build --release' $vcVars
+    $buildExit = Invoke-CargoBuild 'build --release' $vcVars $cpuLog
 }
 
 if ($buildExit -ne 0) {
@@ -221,5 +288,10 @@ if (-not (Test-Path $exe)) {
     throw "Cargo reported success, but the executable was not found at $exe"
 }
 Write-Host ''
-Write-Host "Salin 0.1.3 built successfully: $exe" -ForegroundColor Green
+Write-Host "Salin 0.1.4 built successfully: $exe" -ForegroundColor Green
+if ($builtWithCuda) {
+    Write-Host 'Backend: NVIDIA CUDA' -ForegroundColor Green
+} else {
+    Write-Warning "Backend: CPU only. Live translation will lag. If you have an NVIDIA GPU, send $cudaLog for diagnosis."
+}
 Write-Host 'Run Salin.exe or use the Start Menu shortcut created by Install-Salin.ps1.'

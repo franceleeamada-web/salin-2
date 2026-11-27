@@ -3,6 +3,7 @@ mod audio;
 mod engine;
 mod events;
 mod model;
+mod overlay;
 mod theme;
 mod transcript;
 
@@ -25,7 +26,7 @@ fn main() -> Result<()> {
     };
 
     eframe::run_native(
-        "Salin 0.1.3",
+        "Salin 0.1.4",
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);

@@ -6,7 +6,8 @@ use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, mpsc};
 
 const TARGET_RATE: usize = 16_000;
-const BLOCK_SAMPLES: usize = TARGET_RATE as usize;
+// 100 ms blocks keep the pause detector and the level meter responsive.
+const BLOCK_SAMPLES: usize = TARGET_RATE / 10;
 
 #[cfg(windows)]
 pub fn run_system_loopback(
@@ -92,7 +93,7 @@ pub fn run_system_loopback(
                 Err(mpsc::TrySendError::Full(_)) => {
                     if !queue_warning_sent {
                         let _ = events.send(UiEvent::Status(
-                            "Translation is behind real time; some audio may be skipped".to_owned(),
+                            "Audio queue is full; the translation engine has stopped reading audio".to_owned(),
                         ));
                         queue_warning_sent = true;
                     }

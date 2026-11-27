@@ -40,6 +40,10 @@ pub enum UiEvent {
         confidence: f32,
     },
     Transcript(TranscriptEntry),
+    /// The phrase being spoken right now (not final). Empty clears it.
+    Partial(String),
+    /// Seconds of processing per second of audio, and audio waiting.
+    Performance { speed_ratio: f32, backlog_seconds: f32 },
     AudioLevel(f32),
     Error(String),
     SessionStopped,

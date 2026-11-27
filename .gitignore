@@ -1,0 +1,10 @@
+# Build output (thousands of files) and local data. Without this, GitHub
+# Desktop lists every build file as a change.
+/target/
+/models/
+*.bin
+*.bin.download
+build-cuda.log
+build-cpu.log
+build-cuda-vs.log
+*.zip

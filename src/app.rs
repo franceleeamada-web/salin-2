@@ -2,18 +2,19 @@ use crate::audio;
 use crate::engine;
 use crate::events::{TranscriptEntry, TranslationMode, UiEvent};
 use crate::model;
+use crate::overlay::{self, OverlayState, SharedOverlay};
 use crate::theme;
 use crate::transcript;
 use eframe::egui::{self, Align, Color32, FontId, Layout, RichText, Stroke, Vec2};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const SIDE_PANEL_WIDTH: f32 = 292.0;
-const MIN_CONFIDENCE_LABEL: &str = "Automatic detection waits for clear speech";
+const DETECTION_LABEL: &str = "Detected from the speech; re-checked every 30 s";
 
 pub struct SalinApp {
     model_path: PathBuf,
@@ -46,6 +47,10 @@ pub struct SalinApp {
     clipboard_notice: String,
     settings_tab: bool,
     panel_right: bool,
+    partial: String,
+    speed_ratio: Option<f32>,
+    overlay: SharedOverlay,
+    overlay_position: Option<egui::Pos2>,
 }
 
 impl SalinApp {
@@ -95,6 +100,10 @@ impl SalinApp {
             clipboard_notice: String::new(),
             settings_tab: false,
             panel_right: false,
+            partial: String::new(),
+            speed_ratio: None,
+            overlay: Arc::new(Mutex::new(OverlayState::default())),
+            overlay_position: None,
         }
     }
 
@@ -156,11 +165,22 @@ impl SalinApp {
                     self.detected_confidence = confidence;
                 }
                 UiEvent::Transcript(entry) => {
+                    self.partial.clear();
+                    if let Ok(mut overlay) = self.overlay.lock() {
+                        overlay.push_line(&entry.text);
+                    }
                     self.entries.push(entry);
                     if self.entries.len() > 100_000 {
                         self.entries.drain(..10_000);
                     }
                 }
+                UiEvent::Partial(text) => {
+                    if let Ok(mut overlay) = self.overlay.lock() {
+                        overlay.set_partial(&text);
+                    }
+                    self.partial = text;
+                }
+                UiEvent::Performance { speed_ratio, backlog_seconds: _ } => self.speed_ratio = Some(speed_ratio),
                 UiEvent::AudioLevel(level) => self.audio_level = level,
                 UiEvent::Error(error) => {
                     self.last_error = Some(error.clone());
@@ -175,6 +195,10 @@ impl SalinApp {
                     self.stop_flag = None;
                     self.pending_audio_tx = None;
                     self.started_at = None;
+                    self.partial.clear();
+                    if let Ok(mut overlay) = self.overlay.lock() {
+                        overlay.set_partial("");
+                    }
                     if self.last_error.is_none() {
                         self.status = "Stopped".to_owned();
                     }
@@ -229,6 +253,11 @@ impl SalinApp {
         }
         self.last_error = None;
         self.entries.clear();
+        self.partial.clear();
+        self.speed_ratio = None;
+        if let Ok(mut overlay) = self.overlay.lock() {
+            overlay.clear();
+        }
         self.detected_language = if self.mode == TranslationMode::Manual {
             self.languages.iter().find(|(code, _)| code == &self.manual_language).map(|(_, name)| name.clone()).unwrap_or_else(|| "Manual".to_owned())
         } else {
@@ -238,7 +267,7 @@ impl SalinApp {
         self.detected_confidence = 0.0;
         self.starting = true;
         self.status = "Loading Whisper Medium".to_owned();
-        let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<f32>>(12);
+        let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<f32>>(600);
         let stop = Arc::new(AtomicBool::new(false));
         self.stop_flag = Some(stop.clone());
         self.pending_audio_tx = Some(audio_tx);
@@ -332,11 +361,24 @@ impl SalinApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Salin").font(FontId::proportional(19.0)).strong());
-                    ui.label(RichText::new("0.1.3").size(11.0).color(theme::muted()));
+                    ui.label(RichText::new("0.1.4").size(11.0).color(theme::muted()));
                     ui.separator();
                     let status_color = if self.last_error.is_some() { Color32::from_rgb(225, 112, 102) } else if self.running { Color32::from_rgb(145, 190, 150) } else { theme::muted() };
                     ui.label(RichText::new(&self.status).color(status_color));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if self.running {
+                            if let Some(ratio) = self.speed_ratio {
+                                let (text, color) = if ratio <= 1.0 {
+                                    (format!("{} · {:.1}× real time", self.backend, ratio), theme::muted())
+                                } else {
+                                    (format!("{} · {:.1}× real time — too slow", self.backend, ratio), Color32::from_rgb(225, 170, 102))
+                                };
+                                ui.label(RichText::new(text).size(10.0).color(color));
+                            } else {
+                                ui.label(RichText::new(&self.backend).size(10.0).color(theme::muted()));
+                            }
+                            ui.separator();
+                        }
                         ui.label(RichText::new(format!("{}%", (self.audio_level * 100.0).round() as u32)).monospace().size(10.0).color(theme::muted()));
                         let width = (self.audio_level * 62.0).clamp(2.0, 62.0);
                         let (rect, _) = ui.allocate_exact_size(Vec2::new(64.0, 6.0), egui::Sense::hover());
@@ -441,14 +483,15 @@ impl SalinApp {
         } else {
             format!("{} ({})", self.detected_language, self.detected_code)
         }).strong());
-        if !self.detected_code.is_empty() {
-            ui.label(RichText::new(format!("{:.0}% confidence", self.detected_confidence * 100.0)).size(10.0).color(theme::muted()));
-        } else {
-            ui.label(RichText::new(MIN_CONFIDENCE_LABEL).size(10.0).color(theme::muted()));
+        if self.mode != TranslationMode::Manual {
+            ui.label(RichText::new(DETECTION_LABEL).size(10.0).color(theme::muted()));
         }
     }
 
-    fn settings_panel_content(&self, ui: &mut egui::Ui) {
+    fn settings_panel_content(&mut self, ui: &mut egui::Ui) {
+        self.overlay_settings_content(ui);
+        ui.add_space(12.0);
+        ui.separator();
         ui.label(RichText::new("Audio").size(11.0).strong().color(theme::muted()));
         ui.horizontal(|ui| {
             ui.label("Source");
@@ -491,7 +534,7 @@ impl SalinApp {
         ui.add_space(12.0);
         ui.separator();
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
-            ui.label(RichText::new("SALIN 0.1.3 · WINDOWS").size(9.0).color(theme::muted()));
+            ui.label(RichText::new("SALIN 0.1.4 · WINDOWS").size(9.0).color(theme::muted()));
         });
     }
 
@@ -540,7 +583,7 @@ impl SalinApp {
                     ui.add_space(14.0);
                     ui.separator();
                     ui.label(RichText::new("Salin will keep the audio and translation on this PC.").size(11.0).color(theme::muted()));
-                } else if self.entries.is_empty() {
+                } else if self.entries.is_empty() && self.partial.is_empty() {
                     ui.vertical_centered(|ui| {
                         ui.add_space(86.0);
                         ui.label(RichText::new("English text appears here").size(18.0).strong().color(Color32::from_rgb(174, 181, 193)));
@@ -571,10 +614,50 @@ impl SalinApp {
                                 ui.add_space(10.0);
                                 ui.separator();
                             }
+                            if !self.partial.is_empty() {
+                                ui.label(RichText::new("listening…").size(9.0).color(theme::muted()));
+                                ui.label(RichText::new(&self.partial).size(14.0).italics().color(theme::muted()));
+                            }
                         });
                     let _ = scroll;
                 }
             });
+    }
+
+    fn overlay_settings_content(&mut self, ui: &mut egui::Ui) {
+        ui.label(RichText::new("Subtitle overlay").size(11.0).strong().color(theme::muted()));
+        let Ok(mut overlay) = self.overlay.lock() else { return };
+        let settings = &mut overlay.settings;
+        ui.checkbox(&mut settings.enabled, "Show subtitles over other windows");
+        ui.add_enabled_ui(settings.enabled, |ui| {
+            ui.checkbox(&mut settings.locked, "Lock position (clicks pass through)");
+            ui.checkbox(&mut settings.show_live_line, "Show the line being spoken");
+            ui.horizontal(|ui| {
+                ui.label("Text size");
+                ui.add(egui::Slider::new(&mut settings.text_size, 16.0..=64.0).step_by(1.0));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Lines");
+                ui.add(egui::Slider::new(&mut settings.max_lines, 1..=4));
+            });
+            ui.checkbox(&mut settings.background_box, "Dark box behind the text");
+            ui.horizontal(|ui| {
+                ui.label("Keep text for");
+                ui.add(egui::Slider::new(&mut settings.hold_seconds, 2.0..=20.0).step_by(1.0).suffix(" s"));
+            });
+        });
+        ui.label(RichText::new("Unlock to drag or resize the overlay; lock it so clicks reach the video.").size(10.0).color(theme::muted()));
+    }
+
+    fn show_overlay(&mut self, ctx: &egui::Context) {
+        let closed = self.overlay.lock().map(|mut overlay| overlay.take_closed_by_user()).unwrap_or(false);
+        if closed {
+            self.status = "Subtitle overlay hidden; turn it back on in Settings".to_owned();
+        }
+        let position = *self
+            .overlay_position
+            .get_or_insert_with(|| overlay::default_position(ctx.input(|input| input.viewport().monitor_size)));
+        overlay::show(ctx, &self.overlay, position);
     }
 
     fn show_bottom_bar(&mut self, ctx: &egui::Context) {
@@ -601,6 +684,9 @@ impl SalinApp {
                         let has_text = !self.entries.is_empty();
                         if ui.add_enabled(has_text, egui::Button::new("Clear")).clicked() {
                             self.entries.clear();
+                            if let Ok(mut overlay) = self.overlay.lock() {
+                                overlay.clear();
+                            }
                             self.clipboard_notice.clear();
                         }
                         if ui.add_enabled(has_text, egui::Button::new("SRT")).clicked() { self.save_srt(); }
@@ -616,6 +702,12 @@ impl SalinApp {
 }
 
 impl eframe::App for SalinApp {
+    // The subtitle overlay is cleared with the colour Windows makes
+    // transparent. The main window is fully covered by opaque panels.
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        overlay::TRANSPARENT_KEY.to_normalized_gamma_f32()
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events();
         self.join_finished_workers();
@@ -623,6 +715,7 @@ impl eframe::App for SalinApp {
         self.show_side_panel(ctx);
         self.show_bottom_bar(ctx);
         self.show_transcript(ctx);
+        self.show_overlay(ctx);
         ctx.request_repaint_after(Duration::from_millis(100));
     }
 }

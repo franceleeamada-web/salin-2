@@ -1,6 +1,6 @@
-# Salin 0.1.3
+# Salin 0.1.4
 
-A standalone Windows desktop app that listens to PC playback audio and produces an English transcript locally.
+A standalone Windows desktop app that listens to PC playback audio (YouTube, videos, anything your PC plays) and shows live English subtitles over your screen, translated locally.
 
 ## First milestone
 
@@ -9,6 +9,8 @@ A standalone Windows desktop app that listens to PC playback audio and produces 
 - Three modes: **Automatic** (detect the source language; translate non-English speech to English and transcribe English speech), **Always English** (always use Whisper's English translation task), and **Manual language**.
 - The destination is English. Malay (`ms`) is included in Whisper's multilingual language set.
 - English transcript with timestamps, Copy, TXT export and SRT export.
+- **Subtitle overlay**: a see-through, always-on-top subtitle bar at the bottom of the screen, outside the Salin window. Unlocked, it can be dragged and resized; locked, clicks pass through to the video. Text size, number of lines, background and how long text stays are set in Settings → Subtitle overlay.
+- A live line shows the phrase being spoken while it is still being translated (only when the PC is fast enough; see below).
 - No cloud speech service. Once the model is downloaded, the audio capture and translation run locally.
 - Main window based on Bakal 1.2.16: a compact tab row, dockable/resizable side panel that moves left or right, and a central transcript area. It follows Bakal’s square corners, dark panel colors, compact spacing, raised buttons, sunken controls and low-profile scrollbars.
 
@@ -33,18 +35,20 @@ A standalone Windows desktop app that listens to PC playback audio and produces 
 - Visual Studio 2022 Build Tools with **Desktop development with C++**.
 - The **C++ Clang tools for Windows** optional component (provides `libclang.dll` for Whisper binding generation).
 - CMake available on `PATH`.
-- CUDA Toolkit and `nvcc` for the optional CUDA build. `Build-Salin.ps1` tries CUDA first when available; if that build fails, it retries the CPU build.
+- CUDA Toolkit and `nvcc` for the CUDA build (strongly recommended: Whisper Medium on the CPU is usually too slow for live subtitles). `Build-Salin.ps1` tries CUDA first when available; if that build fails, it prints the end of the error, keeps the full log in `build-cuda.log`, and builds the CPU version instead. The build result line says which backend was built, and the running app shows it in the top bar.
 
 To rebuild after changing source files, run `Build-Salin.ps1` from the installed folder. It runs `cargo build --release` without `--locked`.
 
 ## Current behavior and known limits
 
-- **Whisper is chunk-based, not simultaneous speech translation.** Salin processes overlapping 8-second audio windows, advancing 6 seconds at a time. There is a delay before the first translated text appears, and speed depends on the GPU/CPU and the audio.
-- The Automatic mode uses Whisper's own language detector and a confidence threshold. Very short, noisy, musical or mixed-language clips may be uncertain or misclassified.
+- **How live it is.** Salin splits the audio into phrases at natural pauses (or at the quietest point once a phrase reaches 7 seconds) and translates each finished phrase. Text appears shortly after each phrase ends; the delay is the phrase's pause plus Whisper's processing time.
+- The top bar shows the backend and speed, for example `NVIDIA CUDA · 0.2× real time`. Above 1.0× the PC cannot keep up: Salin then skips the oldest waiting audio so the subtitles stay close to what is playing, and says so in the status line.
+- Automatic mode lets Whisper detect the language inside the translation pass and re-checks it every 30 seconds. Very short, noisy, musical or mixed-language clips may be misclassified.
 - The current capture source is the default Windows playback device. It captures the system mix, not one chosen application, and may include notification sounds or other audio playing at the same time.
 - The model is downloaded separately from the application source. The project does not include the 1.53 GB model file.
 - CUDA is optional. A CPU build is used when the CUDA Toolkit is not available or the CUDA build cannot complete.
-- This milestone does not yet include a floating subtitle overlay, per-application capture, imported video/audio file transcription, speaker identification, or a SeamlessStreaming backend.
+- Overlay settings are not saved between launches yet.
+- This milestone does not yet include per-application capture, imported video/audio file transcription, speaker identification, or a SeamlessStreaming backend.
 
 ## Local files
 
