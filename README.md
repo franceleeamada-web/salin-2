@@ -1,4 +1,4 @@
-# Salin 0.1.6
+# Salin 0.1.7
 
 A standalone Windows desktop app that listens to PC playback audio (YouTube, videos, anything your PC plays) and shows live English subtitles over your screen, translated locally.
 
@@ -35,7 +35,7 @@ A standalone Windows desktop app that listens to PC playback audio (YouTube, vid
 - `watch.bat`: start it and leave it minimized. It builds only when `target\.build_trigger` changes (an AI touches it when a task is done) or when GitHub Desktop pulls (`.git\ORIG_HEAD` changes). Every build is logged to `target\build.log`.
 - `build.bat`: one build now, the same way.
 - Before each build, `sync_version.ps1` sets the version in `Cargo.toml` to the branch's number (or a `vX.Y.Z` tag at HEAD); on `main` it leaves it alone. The app shows the version from `Cargo.toml`.
-- The old `salin.exe` is renamed to `salin.exe.old.<random>` first, so the build works while Salin is open; if the build fails, the old one is put back.
+- `salin.exe` is renamed to `salin.exe.old.<random>` only when Salin is running (so the build can write a new one). Every rename is undone if the build fails. Before and after each build, a missing `salin.exe` is restored from the newest saved copy, so a build never leaves you without one.
 - The build runs `Build-Salin.ps1` (Visual Studio tools, libclang, CUDA first, CPU fallback).
 - After a successful build, the Desktop and Start Menu `Salin` shortcuts are created if missing. They run `target\release\salin.exe`.
 

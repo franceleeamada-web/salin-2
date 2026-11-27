@@ -1,4 +1,9 @@
-# Salin 0.1.6 — build status
+# Salin 0.1.7 — build status
+
+## What changed in 0.1.7
+
+- Auto builder fix: builds could leave only `salin.exe.old.*` copies and no `salin.exe`. Now the exe is moved aside only when Salin is running, each rename is recorded as it happens and undone if the build fails, and a missing `salin.exe` is restored from the newest saved copy before and after every build. Tested on the laptop: the "only .old copies" state plus a failing build (restored, kept), and a normal build (no rename, new exe). Not tested: the rename while Salin is running.
+
 
 ## What changed in 0.1.6
 
