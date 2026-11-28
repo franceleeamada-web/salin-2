@@ -6,11 +6,16 @@ mod audio;
 mod controls;
 mod engine;
 mod events;
+mod guide;
 mod model;
 mod overlay;
 mod settings;
 mod theme;
 mod transcript;
+mod video_player;
+mod voiceid;
+mod voiceid_page;
+mod voiceprint;
 
 use anyhow::{Context, Result};
 use eframe::egui;
@@ -74,7 +79,7 @@ fn salin_data_dir() -> Result<PathBuf> {
     app_root_from_executable(&executable)
 }
 
-fn app_root_from_executable(executable: &Path) -> Result<PathBuf> {
+pub(crate) fn app_root_from_executable(executable: &Path) -> Result<PathBuf> {
     let executable_dir = executable
         .parent()
         .context("Salin.exe does not have a parent directory")?;

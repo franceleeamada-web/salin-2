@@ -6,6 +6,8 @@ $ErrorActionPreference = 'Stop'
 $installRoot = [IO.Path]::GetFullPath($InstallRoot)
 $modelRoot = Join-Path $installRoot 'models'
 $settingsFile = Join-Path $installRoot 'settings.json'
+# [Claude] 1.0.0: VoiceID cards (voiceprints) are kept like the settings.
+$voiceIdRoot = Join-Path $installRoot 'voiceid'
 $startMenuShortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Salin.lnk'
 $desktopShortcut = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Salin.lnk'
 
@@ -44,10 +46,11 @@ if ($isGitCheckout) {
     if ($RemoveModel) {
         if (Test-Path $modelRoot) { Remove-Item $modelRoot -Recurse -Force }
         if (Test-Path $settingsFile) { Remove-Item $settingsFile -Force }
-        Write-Host "Salin's shortcuts, build output, model and settings were removed. The Git repository in $installRoot was left in place."
+        if (Test-Path $voiceIdRoot) { Remove-Item $voiceIdRoot -Recurse -Force }
+        Write-Host "Salin's shortcuts, build output, models, settings and VoiceID cards were removed. The Git repository in $installRoot was left in place."
     } else {
-        Write-Host "Salin's shortcuts and build output were removed. The Git repository in $installRoot was left in place, with the model and settings."
-        Write-Host 'To remove the model and settings too, rerun this script with -RemoveModel.'
+        Write-Host "Salin's shortcuts and build output were removed. The Git repository in $installRoot was left in place, with the models, settings and VoiceID cards."
+        Write-Host 'To remove the models, settings and VoiceID cards too, rerun this script with -RemoveModel.'
     }
     exit 0
 }
@@ -56,11 +59,11 @@ if ($RemoveModel) {
     Remove-Item -LiteralPath $installRoot -Recurse -Force
     $legacyDataRoot = Join-Path $env:LOCALAPPDATA 'Salin'
     if (Test-Path $legacyDataRoot) { Remove-Item $legacyDataRoot -Recurse -Force }
-    Write-Host 'Salin was removed, including its downloaded model and settings.'
+    Write-Host 'Salin was removed, including its downloaded models, settings and VoiceID cards.'
 } else {
     Get-ChildItem -LiteralPath $installRoot -Force |
-        Where-Object { $_.Name -ne 'models' -and $_.Name -ne 'settings.json' } |
+        Where-Object { $_.Name -ne 'models' -and $_.Name -ne 'settings.json' -and $_.Name -ne 'voiceid' } |
         Remove-Item -Recurse -Force
-    Write-Host "Salin was removed. The Whisper model and settings were kept in $installRoot."
+    Write-Host "Salin was removed. The models, settings and VoiceID cards were kept in $installRoot."
     Write-Host 'To remove them too, rerun this script with -RemoveModel.'
 }

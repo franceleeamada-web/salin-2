@@ -1,5 +1,6 @@
 use crate::events::TranslationMode;
 use crate::overlay::OverlaySettings;
+use crate::voiceid::MatchSettings;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -20,6 +21,8 @@ pub struct Settings {
     /// or resized.
     pub overlay_position: Option<[f32; 2]>,
     pub overlay_size: Option<[f32; 2]>,
+    /// [Claude] 1.0.0: VoiceID matching and label settings.
+    pub voiceid: MatchSettings,
 }
 
 impl Default for Settings {
@@ -31,6 +34,7 @@ impl Default for Settings {
             overlay: OverlaySettings::default(),
             overlay_position: None,
             overlay_size: None,
+            voiceid: MatchSettings::default(),
         }
     }
 }

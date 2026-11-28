@@ -1,8 +1,10 @@
 use crate::events::{TranscriptEntry, TranslationMode, UiEvent};
+use crate::voiceid::{Matcher, SpeakerLabel};
+use crate::voiceprint::{self, VoiceprintModel};
 use anyhow::{Context, Result};
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -33,13 +35,13 @@ const LANGUAGE_REFRESH: Duration = Duration::from_secs(30);
 const PARTIAL_INTERVAL: Duration = Duration::from_millis(1200);
 const PARTIAL_MIN_AUDIO: usize = SAMPLE_RATE * 3 / 2;
 
-struct Phrase {
-    samples: Vec<f32>,
-    start_sample: u64,
+pub(crate) struct Phrase {
+    pub(crate) samples: Vec<f32>,
+    pub(crate) start_sample: u64,
 }
 
 /// Splits the continuous PC audio into phrases at natural pauses.
-struct PhraseSplitter {
+pub(crate) struct PhraseSplitter {
     current: Vec<f32>,
     current_start: u64,
     position: u64,
@@ -51,7 +53,7 @@ struct PhraseSplitter {
 }
 
 impl PhraseSplitter {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             current: Vec::with_capacity(MAX_PHRASE + SAMPLE_RATE),
             current_start: 0,
@@ -64,7 +66,7 @@ impl PhraseSplitter {
         }
     }
 
-    fn push(&mut self, block: &[f32], out: &mut VecDeque<Phrase>) {
+    pub(crate) fn push(&mut self, block: &[f32], out: &mut VecDeque<Phrase>) {
         for &sample in block {
             self.frame.push(sample);
             if self.frame.len() == FRAME {
@@ -179,7 +181,7 @@ impl PhraseSplitter {
         (self.in_speech && self.current.len() >= PARTIAL_MIN_AUDIO).then_some(self.current.as_slice())
     }
 
-    fn flush(&mut self, out: &mut VecDeque<Phrase>) {
+    pub(crate) fn flush(&mut self, out: &mut VecDeque<Phrase>) {
         if self.in_speech && self.speech_samples >= MIN_SPEECH {
             self.emit_all(out);
         }
@@ -202,6 +204,65 @@ impl LanguageCache {
     }
 }
 
+/// [Claude] 1.0.0: what the engine needs to name speakers with VoiceID.
+pub struct VoiceSetup {
+    pub model_path: PathBuf,
+    /// The cards and settings in use; the window replaces it when they change.
+    pub matcher: Arc<RwLock<Matcher>>,
+}
+
+/// Names the speaker of one finished phrase. The voiceprint model loads the
+/// first time it is needed. A problem is reported once (as a warning; the
+/// line is still shown, without a name).
+struct SpeakerNamer {
+    setup: Option<VoiceSetup>,
+    model: Option<VoiceprintModel>,
+    reported: Option<String>,
+}
+
+impl SpeakerNamer {
+    fn name(&mut self, samples: &[f32], events: &Sender<UiEvent>) -> Option<SpeakerLabel> {
+        let setup = self.setup.as_ref()?;
+        let matcher = setup.matcher.clone();
+        let model_path = setup.model_path.clone();
+        let min_speech = {
+            let matcher = matcher.read().ok()?;
+            if !matcher.is_active() {
+                return None;
+            }
+            matcher.settings.min_speech
+        };
+        let speech = voiceprint::speech_only(samples);
+        if voiceprint::seconds(speech.len()) < min_speech.max(voiceprint::MIN_SPEECH_SECONDS) {
+            return None;
+        }
+        if self.model.is_none() {
+            match VoiceprintModel::load(&model_path) {
+                Ok(model) => self.model = Some(model),
+                Err(error) => {
+                    self.report(format!("VoiceID names are off: {error}"), events);
+                    return None;
+                }
+            }
+        }
+        let model = self.model.as_mut()?;
+        match model.embed(&speech) {
+            Ok(print) => matcher.read().ok()?.compare(&print).label,
+            Err(error) => {
+                self.report(format!("VoiceID could not check who spoke: {error}"), events);
+                None
+            }
+        }
+    }
+
+    fn report(&mut self, message: String, events: &Sender<UiEvent>) {
+        if self.reported.as_deref() != Some(message.as_str()) {
+            let _ = events.send(UiEvent::Warning(message.clone()));
+            self.reported = Some(message);
+        }
+    }
+}
+
 pub fn run_translation_worker(
     model_path: PathBuf,
     mode: TranslationMode,
@@ -209,7 +270,9 @@ pub fn run_translation_worker(
     audio_rx: Receiver<Vec<f32>>,
     events: Sender<UiEvent>,
     stop: Arc<AtomicBool>,
+    voice: Option<VoiceSetup>,
 ) -> Result<()> {
+    let mut namer = SpeakerNamer { setup: voice, model: None, reported: None };
     let _ = events.send(UiEvent::Status("Loading Whisper Medium".to_owned()));
     let use_gpu = cfg!(feature = "cuda");
     let mut context_parameters = WhisperContextParameters::default();
@@ -275,6 +338,7 @@ pub fn run_translation_worker(
             let translated = source_code != "en";
             let text = lines.join(" ");
             if !text.is_empty() {
+                let speaker = namer.name(&phrase.samples, &events);
                 let _ = events.send(UiEvent::Transcript(TranscriptEntry {
                     start,
                     end,
@@ -282,6 +346,7 @@ pub fn run_translation_worker(
                     source_name,
                     text,
                     translated,
+                    speaker,
                 }));
             }
             let _ = events.send(UiEvent::Performance { speed_ratio, backlog_seconds: waiting as f32 / SAMPLE_RATE as f32 });
@@ -499,7 +564,7 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let worker = std::thread::spawn(move || {
-            run_translation_worker(model.into(), mode, "en".into(), audio_rx, events_tx, worker_stop)
+            run_translation_worker(model.into(), mode, "en".into(), audio_rx, events_tx, worker_stop, None)
         });
         loop {
             match events_rx.recv().unwrap() {

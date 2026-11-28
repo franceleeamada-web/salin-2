@@ -11,3 +11,7 @@ build-cuda-vs.log
 settings.json
 settings.json.tmp
 settings.damaged.json
+# VoiceID cards (voiceprints) and the temporary sound file used while a file is read.
+/voiceid/
+# A libmpv-2.dll placed for the VoiceID player.
+/mpv/

@@ -8,18 +8,49 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc::Sender};
 use std::thread::{self, JoinHandle};
 
-pub const MODEL_FILE: &str = "ggml-medium.bin";
-pub const MODEL_SIZE_LABEL: &str = "about 1.53 GB";
-const MODEL_URL: &str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/fb5ed9369c26eaf08392504d8446da431e0fffb9/ggml-medium.bin";
-const MODEL_SHA256: &str = "6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208";
-const MIN_MODEL_BYTES: u64 = 1_400_000_000;
+/// A model file Salin downloads once and checks with SHA-256.
+pub struct ModelFile {
+    pub file: &'static str,
+    pub name: &'static str,
+    pub size_label: &'static str,
+    url: &'static str,
+    sha256: &'static str,
+    min_bytes: u64,
+}
+
+pub const WHISPER: ModelFile = ModelFile {
+    file: "ggml-medium.bin",
+    name: "Whisper Medium",
+    size_label: "about 1.53 GB",
+    url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/fb5ed9369c26eaf08392504d8446da431e0fffb9/ggml-medium.bin",
+    sha256: "6c14d5adee5f86394037b4e4e8b59f1673b6cee10e3cf0b11bbdbee79c156208",
+    min_bytes: 1_400_000_000,
+};
+
+/// [Claude] 1.0.0: VoiceID's voiceprint model (WeSpeaker ResNet34, VoxCeleb2,
+/// CC BY 4.0), pinned to one revision.
+pub const VOICEPRINT: ModelFile = ModelFile {
+    file: "wespeaker-voxceleb-resnet34-LM.onnx",
+    name: "VoiceID voiceprint model",
+    size_label: "about 27 MB",
+    url: "https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM/resolve/f0c48c298fd835726c27956a5d617bad7115627e/voxceleb_resnet34_LM.onnx",
+    sha256: "7bb2f06e9df17cdf1ef14ee8a15ab08ed28e8d0ef5054ee135741560df2ec068",
+    min_bytes: 26_000_000,
+};
+
+pub const MODEL_FILE: &str = WHISPER.file;
+pub const MODEL_SIZE_LABEL: &str = WHISPER.size_label;
 
 pub fn model_path(model_dir: &Path) -> PathBuf {
     model_dir.join(MODEL_FILE)
 }
 
 pub fn model_is_ready(path: &Path) -> bool {
-    path.metadata().map(|meta| meta.len() >= MIN_MODEL_BYTES).unwrap_or(false)
+    file_is_ready(&WHISPER, path)
+}
+
+pub fn file_is_ready(model: &ModelFile, path: &Path) -> bool {
+    path.metadata().map(|meta| meta.len() >= model.min_bytes).unwrap_or(false)
 }
 
 pub fn start_download(
@@ -30,7 +61,9 @@ pub fn start_download(
     thread::Builder::new()
         .name("salin-model-download".to_owned())
         .spawn(move || {
-            let result = download_model(&destination, &events, &cancel);
+            let result = download_file(&WHISPER, &destination, &cancel, &mut |downloaded, total| {
+                let _ = events.send(UiEvent::ModelProgress { downloaded, total });
+            });
             match result {
                 Ok(()) => {
                     let _ = events.send(UiEvent::ModelReady);
@@ -43,18 +76,34 @@ pub fn start_download(
         .expect("could not start the model download thread")
 }
 
-fn download_model(destination: &Path, events: &Sender<UiEvent>, cancel: &AtomicBool) -> Result<()> {
+/// [Claude] 1.0.0: downloads VoiceID's voiceprint model in the background.
+pub fn start_voiceprint_download(destination: PathBuf, events: Sender<UiEvent>, cancel: Arc<AtomicBool>) -> JoinHandle<()> {
+    thread::Builder::new()
+        .name("salin-voiceprint-download".to_owned())
+        .spawn(move || {
+            let result = download_file(&VOICEPRINT, &destination, &cancel, &mut |downloaded, total| {
+                let _ = events.send(UiEvent::VoiceModelProgress { downloaded, total });
+            });
+            let _ = events.send(match result {
+                Ok(()) => UiEvent::VoiceModelReady,
+                Err(error) => UiEvent::VoiceModelError(format!("{error:#}")),
+            });
+        })
+        .expect("could not start the voiceprint model download thread")
+}
+
+fn download_file(model: &ModelFile, destination: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(u64, Option<u64>)) -> Result<()> {
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent).context("could not create the model folder")?;
     }
 
-    let temporary = destination.with_extension("bin.download");
+    let temporary = destination.with_file_name(format!("{}.download", model.file));
     let client = reqwest::blocking::Client::builder()
         .user_agent(concat!("Salin/", env!("CARGO_PKG_VERSION")))
         .build()
         .context("could not initialize the download client")?;
     let mut response = client
-        .get(MODEL_URL)
+        .get(model.url)
         .send()
         .context("could not connect to the model host")?
         .error_for_status()
@@ -78,17 +127,17 @@ fn download_model(destination: &Path, events: &Sender<UiEvent>, cancel: &AtomicB
         output.write_all(&buffer[..count]).context("could not write the model file")?;
         hasher.update(&buffer[..count]);
         downloaded += count as u64;
-        let _ = events.send(UiEvent::ModelProgress { downloaded, total: (total > 0).then_some(total) });
+        progress(downloaded, (total > 0).then_some(total));
     }
     output.flush().context("could not finish writing the model file")?;
     drop(output);
 
-    if downloaded < MIN_MODEL_BYTES {
+    if downloaded < model.min_bytes {
         let _ = fs::remove_file(&temporary);
-        bail!("the downloaded file is too small to be the Whisper Medium model");
+        bail!("the downloaded file is too small to be the {}", model.name);
     }
     let actual_hash = format!("{:x}", hasher.finalize());
-    if actual_hash != MODEL_SHA256 {
+    if actual_hash != model.sha256 {
         let _ = fs::remove_file(&temporary);
         bail!("model checksum did not match; the incomplete file was discarded");
     }

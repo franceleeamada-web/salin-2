@@ -1,4 +1,16 @@
-# Salin 0.1.7 — build status
+# Salin 1.0.0 — build status
+
+## What changed in 1.0.0
+
+- **VoiceID** (`src/voiceid.rs`, `src/voiceid_page.rs`, `src/voiceprint.rs`): names the speaker of each translated line. VoiceID tab with a media player ported from Itsurang Bakal 1.2.18 (`src/video_player.rs`, libmpv loaded at run time), a waveform timeline (click to seek, drag to mark, drag the I/O markers, wheel zoom, Shift+wheel/middle-drag scroll), Bakal-style person cards with collections, live matching settings, and Test (the whole file through VoiceID, with a coloured band on the timeline). Keys: Space, ←/→ frame, Shift+←/→ 5 s, I, O, P, Esc.
+- Voiceprints: WeSpeaker ResNet34 (CC BY 4.0, 27 MB, downloaded from the VoiceID tab, SHA-256 checked) through ONNX Runtime (`ort` 2.0.0-rc.13, the version Bakal uses) on the CPU. Kaldi filter banks computed in Rust (`rustfft`). Only voiceprints are saved (`voiceid\voiceid.json`); a file's sound is read with a second, silent mpv into a temporary WAV in `voiceid\` that is deleted straight away.
+- The engine names each finished line (`engine::VoiceSetup`); the overlay draws each line in its speaker's colour; Copy/TXT/SRT write `Name: text`. Translate tab: Speaker names on/off and the collection in use. Settings tab: VoiceID model and card count. VoiceID problems that don't stop translation show in an amber box.
+- **Guide tab** and `GUIDE.md` (built into the exe): the full user guide with clickable sections.
+- `build.rs`: delay-loads `DirectML.dll` (linked by ONNX Runtime's Windows build, never used) so salin.exe starts without it. `ort`'s `copy-dylibs` is off: with Cargo 1.100's new build folder layout it fails to copy DLLs.
+- `Uninstall-Salin.ps1` keeps the `voiceid` folder like the settings (it would have deleted the cards). `.gitignore`: `/voiceid/`, `/mpv/`.
+
+Verification (laptop, 2026-11-27): `cargo test --release`: 34 pass, 4 ignored. Real-model checks run by hand: voiceprints of one Windows voice 0.89–0.91 alike, of two different voices 0.20, about 50–65 ms each on the CPU; mpv sound reading of a WAV, a 44.1 kHz stereo WAV and a 4:44 WebM video (0.8 s). In the running app: VoiceID tab (window grows and shrinks back), Open… dialog, video and waveform, drag-marking, New VoiceID from part, naming, Test (47 lines on a live-performance video), Matching side, Guide tab. **End to end:** two VoiceIDs made from two Windows voices, Start, a clip with both voices played through the speakers: the transcript read "David: Hello everyone, …" and "Zira: Thank you so much, …", and the overlay showed each line in that person's colour. Not checked: real human voices / idol content accuracy, the CUDA build with VoiceID (no NVIDIA GPU here), libmpv on the desktop.
+
 
 ## What changed in 0.1.7
 

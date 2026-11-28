@@ -1,3 +1,4 @@
+use crate::voiceid::SpeakerLabel;
 use std::time::Duration;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -16,6 +17,8 @@ pub struct TranscriptEntry {
     pub source_name: String,
     pub text: String,
     pub translated: bool,
+    /// [Claude] 1.0.0: who said it (VoiceID), when a card matched.
+    pub speaker: Option<SpeakerLabel>,
 }
 
 #[derive(Debug)]
@@ -36,6 +39,12 @@ pub enum UiEvent {
     /// Seconds of processing per second of audio, and audio waiting.
     Performance { speed_ratio: f32, backlog_seconds: f32 },
     AudioLevel(f32),
+    /// [Claude] 1.0.0: something went wrong that does not stop translation
+    /// (for example VoiceID names could not be added).
+    Warning(String),
+    VoiceModelProgress { downloaded: u64, total: Option<u64> },
+    VoiceModelReady,
+    VoiceModelError(String),
     Error(String),
     SessionStopped,
 }

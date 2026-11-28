@@ -2,16 +2,19 @@ use crate::audio;
 use crate::controls;
 use crate::engine;
 use crate::events::{TranscriptEntry, TranslationMode, UiEvent};
+use crate::guide;
 use crate::model;
 use crate::overlay::{self, BackgroundStyle, OverlaySettings, OverlayState, SharedOverlay, TextAlign};
 use crate::settings::{self, Settings};
 use crate::theme;
 use crate::transcript;
+use crate::voiceid::{self, MatchSettings, Matcher, Store};
+use crate::voiceid_page::VoiceIdPage;
 use eframe::egui::{self, Align, Color32, FontId, Layout, RichText, Stroke, Vec2};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -24,7 +27,14 @@ enum Tab {
     Settings,
     /// Only while the overlay is off: the text is shown in one place only.
     Transcript,
+    /// [Claude] 1.0.0
+    VoiceId,
+    Guide,
 }
+
+/// [Claude] 1.0.0: the VoiceID page needs room for the player; the window
+/// grows to at least this while it is open and goes back afterwards.
+const VOICEID_WINDOW: [f32; 2] = [1240.0, 820.0];
 
 pub struct SalinApp {
     model_path: PathBuf,
@@ -67,6 +77,26 @@ pub struct SalinApp {
     /// The last save failed with this message; shown once, retried on the
     /// next change.
     settings_save_error: Option<String>,
+    /// [Claude] 1.0.0: a problem that did not stop anything (shown in amber).
+    warning: Option<String>,
+    voice_store: Store,
+    voice_store_path: PathBuf,
+    voice_settings: MatchSettings,
+    /// What the engine matches against; rebuilt when cards or settings change.
+    matcher: Arc<RwLock<Matcher>>,
+    matcher_settings: MatchSettings,
+    voice_model_path: PathBuf,
+    voice_model_ready: bool,
+    voice_downloading: bool,
+    voice_download_bytes: u64,
+    voice_download_total: Option<u64>,
+    voice_download_cancel: Arc<AtomicBool>,
+    voice_download_handle: Option<JoinHandle<()>>,
+    voice_page: VoiceIdPage,
+    guide: guide::GuideState,
+    /// The window size before the VoiceID page made it bigger.
+    compact_size: Option<Vec2>,
+    last_tab: Tab,
 }
 
 impl SalinApp {
@@ -84,6 +114,24 @@ impl SalinApp {
             }
         };
         let model_dir = data_dir.join("models");
+        let voice_store_path = voiceid::store_path(&data_dir);
+        let mut warning = None;
+        let voice_store = match voiceid::load(&voice_store_path) {
+            voiceid::Loaded::Ok(store) => store,
+            voiceid::Loaded::Missing => Store::default(),
+            voiceid::Loaded::Damaged { error, kept_as } => {
+                let kept = kept_as
+                    .map(|path| format!(" The old file was kept as {}.", path.display()))
+                    .unwrap_or_else(|| " The old file could not be copied aside.".to_owned());
+                warning = Some(format!("VoiceID cards could not be loaded, so none are shown: {error}.{kept}"));
+                Store::default()
+            }
+        };
+        let voice_model_path = model_dir.join(model::VOICEPRINT.file);
+        let voice_model_ready = model::file_is_ready(&model::VOICEPRINT, &voice_model_path);
+        let voice_settings = saved.voiceid.clone();
+        let matcher = Arc::new(RwLock::new(Matcher::new(&voice_store, &voice_settings)));
+        let voice_page = VoiceIdPage::new(data_dir.clone(), voice_model_path.clone());
         let (events_tx, events_rx) = mpsc::channel();
         let mut languages = Vec::new();
         for id in 0..=whisper_rs::get_lang_max_id() {
@@ -140,6 +188,23 @@ impl SalinApp {
             saved_settings: saved,
             settings_changed_at: None,
             settings_save_error: None,
+            warning,
+            voice_store,
+            voice_store_path,
+            matcher_settings: voice_settings.clone(),
+            voice_settings,
+            matcher,
+            voice_model_path,
+            voice_model_ready,
+            voice_downloading: false,
+            voice_download_bytes: 0,
+            voice_download_total: None,
+            voice_download_cancel: Arc::new(AtomicBool::new(false)),
+            voice_download_handle: None,
+            voice_page,
+            guide: guide::GuideState::default(),
+            compact_size: None,
+            last_tab: Tab::Translate,
         }
     }
 
@@ -202,8 +267,9 @@ impl SalinApp {
                 }
                 UiEvent::Transcript(entry) => {
                     self.partial.clear();
+                    let (text, color) = voiceid::shown_line(&entry.text, entry.speaker.as_ref(), &self.voice_settings);
                     if let Ok(mut overlay) = self.overlay.lock() {
-                        overlay.push_line(&entry.text);
+                        overlay.push_line(&text, color);
                     }
                     self.entries.push(entry);
                     if self.entries.len() > 100_000 {
@@ -218,6 +284,24 @@ impl SalinApp {
                 }
                 UiEvent::Performance { speed_ratio, backlog_seconds: _ } => self.speed_ratio = Some(speed_ratio),
                 UiEvent::AudioLevel(level) => self.audio_level = level,
+                UiEvent::Warning(text) => self.warning = Some(text),
+                UiEvent::VoiceModelProgress { downloaded, total } => {
+                    self.voice_download_bytes = downloaded;
+                    self.voice_download_total = total;
+                }
+                UiEvent::VoiceModelReady => {
+                    self.voice_downloading = false;
+                    self.voice_model_ready = true;
+                    self.voice_page.message = Some(("Voiceprint model installed. You can add clips now.".to_owned(), theme::muted()));
+                    self.join_finished_workers();
+                }
+                UiEvent::VoiceModelError(error) => {
+                    self.voice_downloading = false;
+                    if !error.to_ascii_lowercase().contains("cancelled") {
+                        self.warning = Some(format!("The voiceprint model was not downloaded: {error}"));
+                    }
+                    self.join_finished_workers();
+                }
                 UiEvent::Error(error) => {
                     self.last_error = Some(error.clone());
                     self.status = "A problem stopped translation".to_owned();
@@ -256,6 +340,11 @@ impl SalinApp {
         }
         if self.download_handle.as_ref().is_some_and(|handle| handle.is_finished()) {
             if let Some(handle) = self.download_handle.take() {
+                let _ = handle.join();
+            }
+        }
+        if self.voice_download_handle.as_ref().is_some_and(|handle| handle.is_finished()) {
+            if let Some(handle) = self.voice_download_handle.take() {
                 let _ = handle.join();
             }
         }
@@ -313,6 +402,10 @@ impl SalinApp {
         let manual = self.manual_language.clone();
         let events = self.events_tx.clone();
         let thread_stop = stop.clone();
+        let voice = self.voice_model_ready.then(|| engine::VoiceSetup {
+            model_path: self.voice_model_path.clone(),
+            matcher: self.matcher.clone(),
+        });
         match thread::Builder::new()
             .name("salin-whisper-worker".to_owned())
             .spawn(move || {
@@ -323,6 +416,7 @@ impl SalinApp {
                     audio_rx,
                     events.clone(),
                     thread_stop.clone(),
+                    voice,
                 ) {
                     let _ = events.send(UiEvent::Error(format!("Translation engine failed: {error:#}")));
                     thread_stop.store(true, Ordering::Relaxed);
@@ -386,6 +480,84 @@ impl SalinApp {
     }
 
 
+    /// [Claude] 1.0.0: the VoiceID page (player, timeline, cards, matching).
+    fn voiceid_tab(&mut self, ui: &mut egui::Ui) {
+        let ready = self.voice_model_ready;
+        let downloading = self.voice_downloading;
+        let (bytes, total) = (self.voice_download_bytes, self.voice_download_total);
+        let mut start_download = false;
+        let mut cancel_download = false;
+        let changed = {
+            let mut download_block = |ui: &mut egui::Ui| {
+                controls::section_title(ui, "Voiceprint model");
+                ui.label(RichText::new(format!("VoiceID needs the voiceprint model ({}). It is downloaded once and checked before use.", model::VOICEPRINT.size_label)).size(11.0));
+                if downloading {
+                    if ui.button("Cancel download").clicked() {
+                        cancel_download = true;
+                    }
+                    let fraction = total.map(|t| bytes as f32 / t.max(1) as f32).unwrap_or(0.0).clamp(0.0, 1.0);
+                    ui.add(egui::ProgressBar::new(fraction).show_percentage().animate(true));
+                } else if ui.button("Download voiceprint model").clicked() {
+                    start_download = true;
+                }
+                controls::section_divider(ui);
+            };
+            self.voice_page.show(ui, &mut self.voice_store, &mut self.voice_settings, ready, &mut download_block)
+        };
+        if start_download && !self.voice_downloading {
+            self.voice_download_cancel = Arc::new(AtomicBool::new(false));
+            self.voice_downloading = true;
+            self.voice_download_bytes = 0;
+            self.voice_download_total = None;
+            self.voice_download_handle = Some(model::start_voiceprint_download(self.voice_model_path.clone(), self.events_tx.clone(), self.voice_download_cancel.clone()));
+        }
+        if cancel_download {
+            self.voice_download_cancel.store(true, Ordering::Relaxed);
+        }
+        if changed {
+            self.save_voice_store();
+        }
+    }
+
+    fn save_voice_store(&mut self) {
+        if let Err(error) = voiceid::save(&self.voice_store_path, &self.voice_store) {
+            self.warning = Some(format!("VoiceID cards were not saved: {error:#}"));
+        }
+        self.rebuild_matcher();
+    }
+
+    fn rebuild_matcher(&mut self) {
+        match self.matcher.write() {
+            Ok(mut matcher) => *matcher = Matcher::new(&self.voice_store, &self.voice_settings),
+            Err(_) => self.warning = Some("VoiceID names stopped working after an error; restart Salin.".to_owned()),
+        }
+        self.matcher_settings = self.voice_settings.clone();
+    }
+
+    /// Grows the window for the VoiceID page and puts it back afterwards.
+    fn fit_window_to_tab(&mut self, ctx: &egui::Context) {
+        if self.tab == self.last_tab {
+            return;
+        }
+        let size = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
+        if self.tab == Tab::VoiceId {
+            if let Some(size) = size {
+                if size.x < VOICEID_WINDOW[0] || size.y < VOICEID_WINDOW[1] {
+                    self.compact_size = Some(size);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(size.x.max(VOICEID_WINDOW[0]), size.y.max(VOICEID_WINDOW[1]))));
+                }
+            }
+        } else if self.last_tab == Tab::VoiceId {
+            if let Some(compact) = self.compact_size.take() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(compact));
+            }
+            if !self.voice_page.player.is_paused() {
+                let _ = self.voice_page.player.pause();
+            }
+        }
+        self.last_tab = self.tab;
+    }
+
     fn overlay_enabled(&self) -> bool {
         self.overlay.lock().map(|overlay| overlay.settings.enabled).unwrap_or(false)
     }
@@ -436,10 +608,11 @@ impl SalinApp {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    let mut tabs = vec![(Tab::Translate, "Translate"), (Tab::Overlay, "Overlay"), (Tab::Settings, "Settings")];
+                    let mut tabs = vec![(Tab::Translate, "Translate"), (Tab::Overlay, "Overlay"), (Tab::VoiceId, "VoiceID"), (Tab::Settings, "Settings")];
                     if !overlay_on {
                         tabs.push((Tab::Transcript, "Transcript"));
                     }
+                    tabs.push((Tab::Guide, "Guide"));
                     for (tab, name) in tabs {
                         if ui.selectable_label(self.tab == tab, name).clicked() {
                             self.tab = tab;
@@ -462,8 +635,27 @@ impl SalinApp {
                         });
                     ui.add_space(4.0);
                 }
+                if let Some(warning) = self.warning.clone() {
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(52, 44, 30))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(122, 98, 58)))
+                        .inner_margin(egui::Margin::same(6.0))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(&warning).size(11.0).color(Color32::from_rgb(232, 196, 136)));
+                                if ui.small_button("×").on_hover_text("Dismiss").clicked() {
+                                    self.warning = None;
+                                }
+                            });
+                        });
+                    ui.add_space(4.0);
+                }
                 if self.tab == Tab::Transcript {
                     self.transcript_tab(ui);
+                    return;
+                }
+                if self.tab == Tab::VoiceId {
+                    self.voiceid_tab(ui);
                     return;
                 }
                 egui::ScrollArea::vertical()
@@ -475,7 +667,8 @@ impl SalinApp {
                             Tab::Translate => self.translate_tab(ui),
                             Tab::Overlay => self.overlay_tab(ui),
                             Tab::Settings => self.settings_tab(ui),
-                            Tab::Transcript => {}
+                            Tab::Guide => guide::show(ui, &mut self.guide),
+                            Tab::Transcript | Tab::VoiceId => {}
                         }
                     });
             });
@@ -532,6 +725,21 @@ impl SalinApp {
         if self.mode != TranslationMode::Manual {
             ui.label(RichText::new(DETECTION_LABEL).size(10.0).color(theme::muted()));
         }
+        controls::section_divider(ui);
+        controls::section_title(ui, "Speaker names (VoiceID)");
+        ui.checkbox(&mut self.voice_settings.enabled, "Name who is speaking").on_hover_text("Adds the VoiceID name to each line. Set people up in the VoiceID tab.");
+        let mut collections: Vec<(Option<u64>, String)> = vec![(None, "All VoiceIDs".to_owned())];
+        collections.extend(self.voice_store.collections.iter().map(|c| (Some(c.id), c.name.clone())));
+        controls::dropdown_row(ui, "salin_translate_collection", "Use", "Only these people are matched. Pick the group you are watching.", &mut self.voice_settings.collection, &collections);
+        let in_use = Matcher::new(&self.voice_store, &self.voice_settings).card_count();
+        let note = if !self.voice_model_ready {
+            "Open the VoiceID tab to download the voiceprint model and add people.".to_owned()
+        } else if in_use == 0 {
+            "No VoiceIDs with clips yet: add people in the VoiceID tab.".to_owned()
+        } else {
+            format!("{in_use} VoiceID{} in use. Changes apply to the next line.", if in_use == 1 { "" } else { "s" })
+        };
+        ui.label(RichText::new(note).size(10.0).color(theme::muted()));
         if self.overlay_enabled() {
             controls::section_divider(ui);
             ui.label(RichText::new(format!(
@@ -629,6 +837,9 @@ impl SalinApp {
         let backend = if self.running || self.starting { self.backend.clone() } else { "Auto".to_owned() };
         row(ui, "Device", &backend);
         row(ui, "Model file", if self.model_ready { "Installed" } else { "Not installed" });
+        row(ui, "VoiceID model", if self.voice_model_ready { "Installed (runs on the CPU)" } else { "Not installed" });
+        let cards = self.voice_store.cards.len();
+        row(ui, "VoiceIDs", &format!("{cards} card{}, {} collection{}", if cards == 1 { "" } else { "s" }, self.voice_store.collections.len(), if self.voice_store.collections.len() == 1 { "" } else { "s" }));
         if !self.model_ready {
             controls::section_divider(ui);
             self.model_download_block(ui);
@@ -659,7 +870,19 @@ impl SalinApp {
                         let source = if entry.translated { format!("{} → EN", entry.source_name) } else { "EN · original".to_owned() };
                         ui.label(RichText::new(source).size(9.0).color(theme::accent()));
                     });
-                    ui.label(RichText::new(&entry.text).size(13.0));
+                    match &entry.speaker {
+                        Some(label) => {
+                            let tag = voiceid::name_tag(label, self.voice_settings.show_percent);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                ui.label(RichText::new(format!("{tag}:")).size(13.0).strong().color(Color32::from_rgb(label.color[0], label.color[1], label.color[2])));
+                                ui.label(RichText::new(&entry.text).size(13.0));
+                            });
+                        }
+                        None => {
+                            ui.label(RichText::new(&entry.text).size(13.0));
+                        }
+                    }
                     ui.add_space(6.0);
                 }
                 if !self.partial.is_empty() {
@@ -691,6 +914,7 @@ impl SalinApp {
             overlay: overlay_settings,
             overlay_position: position.or(self.saved_settings.overlay_position),
             overlay_size: size.or(self.saved_settings.overlay_size),
+            voiceid: self.voice_settings.clone(),
         }
     }
 
@@ -767,8 +991,11 @@ impl SalinApp {
 }
 
 impl eframe::App for SalinApp {
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         self.save_settings_when_changed(true);
+        if let Some(gl) = gl {
+            self.voice_page.player.shutdown_with_gl(gl);
+        }
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -777,6 +1004,10 @@ impl eframe::App for SalinApp {
         self.show_top_bar(ctx);
         self.show_bottom_bar(ctx);
         self.show_main(ctx);
+        self.fit_window_to_tab(ctx);
+        if self.voice_settings != self.matcher_settings {
+            self.rebuild_matcher();
+        }
         self.show_overlay();
         self.save_settings_when_changed(false);
         ctx.request_repaint_after(Duration::from_millis(100));
@@ -788,6 +1019,7 @@ impl Drop for SalinApp {
     fn drop(&mut self) {
         self.save_settings_when_changed(true);
         self.download_cancel.store(true, Ordering::Relaxed);
+        self.voice_download_cancel.store(true, Ordering::Relaxed);
         if let Some(stop) = &self.stop_flag {
             stop.store(true, Ordering::Relaxed);
         }

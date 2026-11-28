@@ -92,7 +92,8 @@ impl Default for OverlaySettings {
 #[derive(Default)]
 pub struct OverlayState {
     pub settings: OverlaySettings,
-    lines: VecDeque<(String, Instant)>,
+    /// Finished lines, with the speaker colour VoiceID gave them.
+    lines: VecDeque<(String, Option<[u8; 3]>, Instant)>,
     partial: String,
     closed_by_user: bool,
     /// Where the overlay window is (screen pixels), kept up to date by the
@@ -105,13 +106,17 @@ pub struct OverlayState {
 
 pub type SharedOverlay = Arc<Mutex<OverlayState>>;
 
+/// A finished line and its VoiceID colour (None: the text colour).
+pub type ShownLine = (String, Option<[u8; 3]>);
+
 impl OverlayState {
     pub fn with_settings(settings: OverlaySettings) -> Self {
         Self { settings, ..Self::default() }
     }
 
-    pub fn push_line(&mut self, text: &str) {
-        self.lines.push_back((text.to_owned(), Instant::now()));
+    /// Adds a finished line; color (VoiceID) replaces the text colour.
+    pub fn push_line(&mut self, text: &str, color: Option<[u8; 3]>) {
+        self.lines.push_back((text.to_owned(), color, Instant::now()));
         while self.lines.len() > 8 {
             self.lines.pop_front();
         }
@@ -132,13 +137,13 @@ impl OverlayState {
         std::mem::take(&mut self.closed_by_user)
     }
 
-    fn visible_lines(&self) -> (Vec<String>, Option<String>) {
+    fn visible_lines(&self) -> (Vec<ShownLine>, Option<String>) {
         let hold = Duration::from_secs_f32(self.settings.hold_seconds.max(1.0));
-        let recent: Vec<String> = self
+        let recent: Vec<ShownLine> = self
             .lines
             .iter()
-            .filter(|(_, at)| at.elapsed() <= hold)
-            .map(|(text, _)| text.clone())
+            .filter(|(_, _, at)| at.elapsed() <= hold)
+            .map(|(text, color, _)| (text.clone(), *color))
             .collect();
         let keep = self.settings.max_lines.max(1) as usize;
         let finals = recent[recent.len().saturating_sub(keep)..].to_vec();
@@ -523,7 +528,7 @@ mod native {
 
     /// Renders into memory (premultiplied BGRA) without a window; for the preview test.
     #[cfg(test)]
-    pub fn preview(w: i32, h: i32, settings: &OverlaySettings, finals: &[String], partial: Option<&str>) -> Vec<u8> {
+    pub fn preview(w: i32, h: i32, settings: &OverlaySettings, finals: &[super::ShownLine], partial: Option<&str>) -> Vec<u8> {
         let mut pixels = vec![0u8; (w * h * 4) as usize];
         unsafe {
             let mut token = 0usize;
@@ -554,7 +559,7 @@ mod native {
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn render(hwnd: HWND, w: i32, h: i32, scale: f32, settings: &OverlaySettings, finals: &[String], partial: Option<&str>, hovered: bool) {
+    unsafe fn render(hwnd: HWND, w: i32, h: i32, scale: f32, settings: &OverlaySettings, finals: &[super::ShownLine], partial: Option<&str>, hovered: bool) {
         if w <= 0 || h <= 0 {
             return;
         }
@@ -691,8 +696,8 @@ mod native {
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn draw(graphics: *mut GpGraphics, w: f32, h: f32, scale: f32, s: &OverlaySettings, finals: &[String], partial: Option<&str>, hovered: bool) {
-        let mut texts: Vec<(String, [u8; 3])> = finals.iter().map(|t| (t.clone(), s.text_color)).collect();
+    unsafe fn draw(graphics: *mut GpGraphics, w: f32, h: f32, scale: f32, s: &OverlaySettings, finals: &[super::ShownLine], partial: Option<&str>, hovered: bool) {
+        let mut texts: Vec<(String, [u8; 3])> = finals.iter().map(|(t, color)| (t.clone(), color.unwrap_or(s.text_color))).collect();
         if let Some(partial) = partial {
             texts.push((partial.to_owned(), s.live_color));
         }
@@ -843,7 +848,7 @@ mod tests {
         }
         let width: i32 = std::env::var("SALIN_PREVIEW_W").ok().and_then(|v| v.parse().ok()).unwrap_or(900);
         let height: i32 = std::env::var("SALIN_PREVIEW_H").ok().and_then(|v| v.parse().ok()).unwrap_or(170);
-        let pixels = native::preview(width, height, &settings, &["Good evening, and welcome to the news.".to_owned(), "Heavy rain is expected in the north tonight.".to_owned()], Some("The south stays dry and"));
+        let pixels = native::preview(width, height, &settings, &[("Ana: Good evening, and welcome to the news.".to_owned(), Some([255, 138, 128])), ("Heavy rain is expected in the north tonight.".to_owned(), None)], Some("The south stays dry and"));
         // Composite over a checkerboard so transparency is visible.
         let mut bmp = Vec::new();
         let row = (width * 3 + 3) & !3;
@@ -881,12 +886,12 @@ mod tests {
     fn shows_only_the_newest_lines() {
         let mut state = OverlayState::default();
         state.settings.max_lines = 2;
-        state.push_line("one");
-        state.push_line("two");
-        state.push_line("three");
+        state.push_line("one", None);
+        state.push_line("two", None);
+        state.push_line("three", Some([1, 2, 3]));
         state.set_partial("four");
         let (finals, partial) = state.visible_lines();
-        assert_eq!(finals, vec!["two".to_owned(), "three".to_owned()]);
+        assert_eq!(finals, vec![("two".to_owned(), None), ("three".to_owned(), Some([1, 2, 3]))]);
         assert_eq!(partial.as_deref(), Some("four"));
     }
 
@@ -894,7 +899,7 @@ mod tests {
     fn final_line_replaces_live_line() {
         let mut state = OverlayState::default();
         state.set_partial("hello wor");
-        state.push_line("Hello world.");
+        state.push_line("Hello world.", None);
         let (_, partial) = state.visible_lines();
         assert!(partial.is_none());
     }

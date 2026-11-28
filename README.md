@@ -1,6 +1,18 @@
-# Salin 0.1.7
+# Salin 1.0.0
 
-A standalone Windows desktop app that listens to PC playback audio (YouTube, videos, anything your PC plays) and shows live English subtitles over your screen, translated locally.
+A standalone Windows desktop app that listens to PC playback audio (YouTube, videos, anything your PC plays) and shows live English subtitles over your screen, translated locally. With VoiceID, each line can start with the name of the person speaking.
+
+**Full user guide:** [GUIDE.md](GUIDE.md), also built into the app (Guide tab). It covers every feature and grows with each new one.
+
+## 1.0.0: VoiceID and the Guide
+
+- **VoiceID tab**: a media player (Itsurang Bakal's libmpv player, ported) with play/pause, frame stepping, 5 s jumps, speed and volume, and a waveform timeline under the video. Drag on the timeline to mark a part where one person talks (I/O markers, adjustable), then **New VoiceID from part** or **Add clip** to an existing card. Only the file's sound is used.
+- **VoiceID cards**: one card per person, Bakal-style (number badge, colour, blue outline when selected), with clip count, seconds of speech, a quality meter and hints. Rename, recolour, move to a collection, switch off for live names, remove clips, delete.
+- **Collections**: group people (for example one idol group). Live naming can use one collection, so only those people are considered.
+- **Live names**: each translated line is compared with the cards in use; the best match's name is added (`Ana: text`), in the person's colour, or both. Matching settings: Needed (how alike), Lead (over the second best), Shortest line, When unsure (no name / `Name?` guess, with a guess range), Show %. Copy, TXT and SRT exports include the names.
+- **Test**: runs the open file through VoiceID like live translation would and lists who each line would be given to (best and next best with percentages), plus a coloured band on the timeline. Moving the Matching sliders updates it at once; click a line to hear it.
+- **Guide tab** and `GUIDE.md`: the comprehensive user guide, with clickable sections.
+- Voiceprints come from the WeSpeaker ResNet34 model (about 27 MB, downloaded once from the VoiceID tab, SHA-256 checked), run through ONNX Runtime on the CPU (about 50 ms per line). Only voiceprints are saved, in `voiceid\voiceid.json`; no audio is kept.
 
 ## First milestone
 
@@ -10,7 +22,7 @@ A standalone Windows desktop app that listens to PC playback audio (YouTube, vid
 - The destination is English. Malay (`ms`) is included in Whisper's multilingual language set.
 - English transcript with timestamps, Copy, TXT export and SRT export.
 - **Subtitle overlay**: a see-through, always-on-top subtitle window at the bottom of the screen, outside the Salin window, with no title bar. Unlocked: drag anywhere on it to move it, drag its edges to resize (a dashed outline shows while the mouse is over it). Locked: clicks pass through to the video. The Overlay tab sets overall opacity; font (any installed Windows font), size, bold, italic, alignment, text colour and opacity; live-line colour; background style (box per line, one box, none), colour and opacity; outline width, colour and opacity; shadow colour and opacity; number of lines, how long text stays and line gap. Each box hugs its own text, and when the overlay is too small for its lines the text shrinks to fit.
-- **Compact window**: one narrow column with Translate, Overlay and Settings tabs. While the overlay is on, the text appears only there (Copy, TXT and SRT still export everything); with the overlay off, a Transcript tab shows it.
+- **Compact window**: one narrow column with Translate, Overlay, VoiceID, Settings and Guide tabs (the window grows while the VoiceID tab is open and goes back afterwards). While the overlay is on, the text appears only there (Copy, TXT and SRT still export everything); with the overlay off, a Transcript tab shows it.
 - All sliders, number boxes and dropdowns are Itsurang Bakal's controls (‹ track ›, number box with mouse wheel, ↺ reset).
 - A live line shows the phrase being spoken while it is still being translated (only when the PC is fast enough; see below).
 - No cloud speech service. Once the model is downloaded, the audio capture and translation run locally.
@@ -29,6 +41,7 @@ A standalone Windows desktop app that listens to PC playback audio (YouTube, vid
 
 3. The installer copies the source files to the install folder when needed, builds Salin there and creates Start Menu and Desktop shortcuts. The source project does not include a prebuilt EXE; the installer compiles Salin on your PC.
 4. The first launch offers a one-time Whisper Medium model download (about 1.53 GB). The file is SHA-256 verified before installation.
+5. VoiceID's player needs `libmpv-2.dll` (the same mpv library Itsurang Bakal uses). Salin looks for it in `SALIN_MPV_DLL`, beside `salin.exe`, in an `mpv` folder inside Salin's folder, and in `E:\dev\toolchains\Media\mpv`. The voiceprint model is downloaded from the VoiceID tab the first time.
 
 ## Auto build (same as Bakal and Lalim)
 
@@ -41,7 +54,9 @@ A standalone Windows desktop app that listens to PC playback audio (YouTube, vid
 
 ## Settings
 
-Salin remembers the translation mode, the Manual language, the panel side, every overlay option, and where the overlay is and how big it is. They are saved in `settings.json` next to the `models` folder, one second after a change and when Salin closes. A damaged file is copied to `settings.damaged.json` and the defaults are used; Salin says so in the window. An overlay saved on a monitor that is no longer connected goes back to the bottom centre.
+Salin remembers the translation mode, the Manual language, the panel side, every overlay option, where the overlay is and how big it is, and the VoiceID matching settings. They are saved in `settings.json` next to the `models` folder, one second after a change and when Salin closes. A damaged file is copied to `settings.damaged.json` and the defaults are used; Salin says so in the window. An overlay saved on a monitor that is no longer connected goes back to the bottom centre.
+
+VoiceID cards and collections are saved in `voiceid\voiceid.json` (only voiceprints, no audio), each time they change. A damaged file is copied to `voiceid.damaged.json` and Salin says so.
 
 ## Build requirements
 
@@ -51,6 +66,8 @@ Salin remembers the translation mode, the Manual language, the panel side, every
 - The **C++ Clang tools for Windows** optional component (provides `libclang.dll` for Whisper binding generation).
 - CMake available on `PATH`.
 - CUDA Toolkit and `nvcc` for the CUDA build (strongly recommended: Whisper Medium on the CPU is usually too slow for live subtitles). `Build-Salin.ps1` tries CUDA first when available; if that build fails, it prints the end of the error, keeps the full log in `build-cuda.log`, and builds the CPU version instead. The build result line says which backend was built, and the running app shows it in the top bar.
+
+The first build downloads ONNX Runtime (used by VoiceID) through the `ort` crate, so it needs internet once. `build.rs` delay-loads `DirectML.dll`, which ONNX Runtime's Windows build links but Salin never uses, so `salin.exe` needs no extra DLLs beside it.
 
 To rebuild after changing source files, run `Build-Salin.ps1` from the installed folder. It runs `cargo build --release` without `--locked`.
 
@@ -62,16 +79,18 @@ To rebuild after changing source files, run `Build-Salin.ps1` from the installed
 - The current capture source is the default Windows playback device. It captures the system mix, not one chosen application, and may include notification sounds or other audio playing at the same time.
 - The model is downloaded separately from the application source. The project does not include the 1.53 GB model file.
 - CUDA is optional. A CPU build is used when the CUDA Toolkit is not available or the CUDA build cannot complete.
-- This milestone does not yet include per-application capture, imported video/audio file transcription, speaker identification, or a SeamlessStreaming backend.
+- VoiceID names whole lines: a line where two people speak gets one name or none. Overlapping speech, music, laughter and very short lines lower accuracy. Speakers are not separated automatically yet (planned: automatic speaker finding with start/end marks, voice isolation, speaker lanes on the timeline, a voice map).
+- Not included yet: per-application capture, imported video/audio file transcription, a SeamlessStreaming backend.
 
 ## Local files
 
 - Program: `E:\dev\programs\Salin`
 - Whisper model: `E:\dev\programs\Salin\models\ggml-medium.bin`
+- VoiceID voiceprint model: `models\wespeaker-voxceleb-resnet34-LM.onnx`; VoiceID cards: `voiceid\voiceid.json`
 - The model is stored in the `models` folder beside Salin's project/install root, not in `%LOCALAPPDATA%`.
-- Uninstall and keep the model and settings: run `Uninstall-Salin.ps1`. It removes the shortcuts and the application files and keeps `models` and `settings.json`.
-- Remove the model and settings too: run `Uninstall-Salin.ps1 -RemoveModel`.
-- When the folder is a Git repository (it has `.git`), the script never deletes the source or `.git`: it removes the shortcuts and the build output (`target`), plus the model and settings with `-RemoveModel`.
+- Uninstall and keep the models, settings and VoiceID cards: run `Uninstall-Salin.ps1`. It removes the shortcuts and the application files and keeps `models`, `settings.json` and `voiceid`.
+- Remove them too: run `Uninstall-Salin.ps1 -RemoveModel`.
+- When the folder is a Git repository (it has `.git`), the script never deletes the source or `.git`: it removes the shortcuts and the build output (`target`), plus the models, settings and VoiceID cards with `-RemoveModel`.
 - The script stops if Salin is running, or if the folder does not look like Salin's.
 
 ## License
