@@ -109,9 +109,44 @@ pub enum Action {
     ClipAdded { card: u64, ranges: Vec<(f64, f64)> },
     /// The cards changed: save them.
     Changed,
+    /// [Claude] 1.0.3: take back the last change (Ctrl+Z or the Undo button).
+    Undo,
     Note(String),
     Problem(String),
 }
+
+/// [Claude] 1.0.3: one step Ctrl+Z can take back.
+pub enum Undo {
+    /// The lanes as they were (pieces and speakers).
+    Lanes { pieces: Vec<Piece>, groups: Vec<Group> },
+    /// A deleted card, and where it was in the list.
+    Card { index: usize, card: crate::voiceid::Card },
+    CardName { id: u64, name: String },
+    /// A deleted collection, where it was, and the cards that were in it.
+    Collection { index: usize, collection: crate::voiceid::Collection, members: Vec<u64> },
+    CollectionName { id: u64, name: String },
+}
+
+/// [Claude] 1.0.3: what a name box being typed in belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Rename {
+    Speaker(u32),
+    Card(u64),
+    Collection(u64),
+}
+
+/// [Claude] 1.0.3: drag-and-drop payloads. Pieces dropped on a lane move
+/// there, on a person are given to them; a speaker dropped on a person is
+/// paired with them, on another lane is merged into it; a card dropped on a
+/// collection moves into it.
+pub struct PieceDrag(pub Vec<u64>);
+pub struct SpeakerDrag(pub u32);
+pub struct CardDrag(pub u64);
+
+/// How many steps Ctrl+Z remembers.
+const UNDO_STEPS: usize = 60;
+/// A cut must leave at least this much of a piece on each side (seconds).
+const MIN_CUT: f64 = 0.1;
 
 #[derive(Clone, Debug, PartialEq)]
 struct AnalysisKey {
@@ -195,12 +230,22 @@ pub struct SpeakerFinder {
     /// Voiceprints for the pieces are made once the settings stop changing.
     prints_due: Option<std::time::Instant>,
     clip_busy: bool,
-    selected_piece: Option<u64>,
-    selected_group: Option<u32>,
-    map_selected: Vec<u64>,
+    /// [Claude] 1.0.3: the selected pieces (click, Shift/Ctrl-click, or
+    /// circled on the map).
+    pub selected: Vec<u64>,
+    pub selected_group: Option<u32>,
+    /// [Claude] 1.0.3: what Ctrl+Z puts back, newest last.
+    pub undo: Vec<Undo>,
+    /// [Claude] 1.0.3: the name being typed in place (double-click or F2).
+    pub renaming: Option<(Rename, String)>,
+    /// [Claude] 1.0.3: speech waiting to be added to a card (card, pieces,
+    /// whole speaker) while another clip is being made.
+    pending_clips: std::collections::VecDeque<(u64, Vec<u64>, Option<u32>)>,
     lasso: Vec<Pos2>,
     edge_drag: Option<(u64, bool)>,
     context_piece: Option<u64>,
+    /// [Claude] 1.0.3: where the lanes were right-clicked (for Cut here).
+    context_time: Option<f64>,
     map_cache: (u64, usize, Vec<(u64, [f32; 2])>),
     hear: Hear,
     preview: Option<Preview>,
@@ -317,12 +362,15 @@ impl SpeakerFinder {
             print_cache_key: (false, 0, OverlapMode::Skip),
             prints_due: None,
             clip_busy: false,
-            selected_piece: None,
+            selected: Vec::new(),
             selected_group: None,
-            map_selected: Vec::new(),
+            undo: Vec::new(),
+            renaming: None,
+            pending_clips: std::collections::VecDeque::new(),
             lasso: Vec::new(),
             edge_drag: None,
             context_piece: None,
+            context_time: None,
             map_cache: (u64::MAX, 0, Vec::new()),
             hear: Hear::Original,
             preview: None,
@@ -384,9 +432,11 @@ impl SpeakerFinder {
         self.prints_cancel.store(true, Ordering::Relaxed);
         self.print_cache.clear();
         self.prints_due = None;
-        self.selected_piece = None;
+        self.selected.clear();
         self.selected_group = None;
-        self.map_selected.clear();
+        self.undo.clear();
+        self.renaming = None;
+        self.pending_clips.clear();
         self.lasso.clear();
         self.hear = Hear::Original;
         self.delete_preview();
@@ -448,7 +498,7 @@ impl SpeakerFinder {
     pub fn start_find(&mut self, s: &FindSettings) -> Vec<Action> {
         let Some(original) = self.original.clone() else { return vec![Action::Problem("Open a file first.".to_owned())] };
         if !self.segmentation_ready() {
-            return vec![Action::Problem("Download the speaker-finding model first (Speakers side panel).".to_owned())];
+            return vec![Action::Problem("Download the speaker-finding model first (Speakers tab).".to_owned())];
         }
         if s.isolate && self.isolation_ready() && self.voices.is_none() {
             // Clean the voices first, then find.
@@ -532,8 +582,8 @@ impl SpeakerFinder {
         self.overlaps = found.overlaps;
         self.applied = Some((grouping, s.overlap));
         self.edited = false;
-        self.selected_piece = None;
-        self.map_selected.clear();
+        self.selected.clear();
+        self.selected_group = None;
         // Reuse the voiceprints of pieces that did not change; the rest are
         // made once the settings stop changing.
         self.fill_from_cache(s);
@@ -774,7 +824,7 @@ impl SpeakerFinder {
                                 let name = store.card(card).map(|c| c.name.clone()).unwrap_or_default();
                                 let how = if cleaned { " (voices cleaned)" } else { "" };
                                 actions.push(Action::Note(if new_card {
-                                    format!("Made a new VoiceID from {speech:.1} s of speech{how}. Type the person's name in the People side panel.")
+                                    format!("Made a new VoiceID from {speech:.1} s of speech{how}. Type the person's name in the People tab.")
                                 } else {
                                     format!("Added {speech:.1} s of speech to {name}{how}.")
                                 }));
@@ -832,6 +882,14 @@ impl SpeakerFinder {
                     if let Some((original, _)) = preview.tracks {
                         actions.push(Action::SelectTrack(original));
                     }
+                }
+            }
+        }
+        // [Claude] 1.0.3: speech given to a card while another clip was being made.
+        if !self.clip_busy {
+            if let Some((card, ids, whole)) = self.pending_clips.pop_front() {
+                if store.card(card).is_some() {
+                    actions.extend(self.add_to_card(store, Some(card), ids, whole, s));
                 }
             }
         }
@@ -944,6 +1002,297 @@ impl SpeakerFinder {
         (score < ODD_PIECE).then_some(score)
     }
 
+    /// [Claude] 1.0.3: keeps the lanes as they are now, for Ctrl+Z.
+    pub fn remember(&mut self) {
+        let step = Undo::Lanes { pieces: self.pieces.clone(), groups: self.groups.clone() };
+        self.remember_step(step);
+    }
+
+    pub fn remember_step(&mut self, step: Undo) {
+        self.undo.push(step);
+        if self.undo.len() > UNDO_STEPS {
+            self.undo.remove(0);
+        }
+    }
+
+    /// [Claude] 1.0.3: puts the lanes back as they were (Ctrl+Z). The page
+    /// takes back the card steps itself.
+    pub fn restore_lanes(&mut self, pieces: Vec<Piece>, groups: Vec<Group>, s: &FindSettings) {
+        self.pieces = pieces;
+        self.groups = groups;
+        let pieces = &self.pieces;
+        self.selected.retain(|id| pieces.iter().any(|p| p.id == *id));
+        if self.selected_group.is_some_and(|g| !self.groups.iter().any(|x| x.id == g)) {
+            self.selected_group = None;
+        }
+        self.renaming = None;
+        self.edited = true;
+        self.refresh_centroids();
+        let missing: Vec<u64> = self.pieces.iter().filter(|p| p.print.is_none()).map(|p| p.id).collect();
+        if !missing.is_empty() {
+            self.start_prints(Some(missing), s);
+        }
+    }
+
+    /// [Claude] 1.0.3: selects a piece (click), or adds or takes it away
+    /// from the selection (Shift or Ctrl + click).
+    pub fn click_piece(&mut self, id: u64, extend: bool) {
+        if extend {
+            if let Some(at) = self.selected.iter().position(|x| *x == id) {
+                self.selected.remove(at);
+            } else {
+                self.selected.push(id);
+            }
+        } else {
+            self.selected = vec![id];
+        }
+        self.selected_group = None;
+    }
+
+    /// [Claude] 1.0.3: what Cut would cut at `at`: the selected pieces the
+    /// playhead is inside, or every piece it is inside when none of them is.
+    pub fn cut_targets(&self, at: f64) -> Vec<u64> {
+        let inside = |p: &Piece| at > p.start + MIN_CUT && at < p.end - MIN_CUT;
+        let selected: Vec<u64> = self.pieces.iter().filter(|p| self.selected.contains(&p.id) && inside(p)).map(|p| p.id).collect();
+        if !selected.is_empty() {
+            return selected;
+        }
+        self.pieces.iter().filter(|p| inside(p)).map(|p| p.id).collect()
+    }
+
+    /// [Claude] 1.0.3: cuts pieces in two at `at` (see cut_targets); both
+    /// halves stay with their speaker and end up selected. Returns how many
+    /// pieces were cut.
+    pub fn cut(&mut self, at: f64, s: &FindSettings) -> usize {
+        let targets = self.cut_targets(at);
+        if targets.is_empty() {
+            return 0;
+        }
+        self.remember();
+        let mut halves = Vec::new();
+        let mut added = Vec::new();
+        for piece in self.pieces.iter_mut().filter(|p| targets.contains(&p.id)) {
+            let id = self.next_piece;
+            self.next_piece += 1;
+            added.push(Piece { id, start: at, end: piece.end, group: piece.group, print: None });
+            piece.end = at;
+            piece.print = None;
+            halves.push(piece.id);
+            halves.push(id);
+        }
+        self.pieces.extend(added);
+        self.pieces.sort_by(|a, b| a.start.total_cmp(&b.start));
+        self.selected = halves.clone();
+        self.selected_group = None;
+        self.edited = true;
+        self.start_prints(Some(halves), s);
+        targets.len()
+    }
+
+    /// [Claude] 1.0.3: the pieces Delete, Play and Give to work on: the
+    /// selected ones, or the selected speaker's.
+    pub fn chosen(&self) -> Vec<u64> {
+        if !self.selected.is_empty() {
+            return self.selected.clone();
+        }
+        match self.selected_group {
+            Some(g) => self.pieces.iter().filter(|p| p.group == g).map(|p| p.id).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// [Claude] 1.0.3: deletes the chosen pieces. Returns how many.
+    pub fn delete_chosen(&mut self) -> usize {
+        let ids = self.chosen();
+        if ids.is_empty() {
+            return 0;
+        }
+        self.remember();
+        self.delete_pieces(&ids);
+        self.selected.clear();
+        ids.len()
+    }
+
+    /// [Claude] 1.0.3: gives pieces to a person. They move to the lane paired
+    /// with that card (a whole speaker is paired instead; a new lane is made
+    /// when there is none) and their speech is added to the card.
+    pub fn assign(&mut self, store: &mut Store, card: u64, ids: Vec<u64>, s: &FindSettings) -> Vec<Action> {
+        if ids.is_empty() || store.card(card).is_none() {
+            return Vec::new();
+        }
+        self.remember();
+        let target = self.groups.iter().find(|g| g.card == Some(card) && g.id != UNSORTED).map(|g| g.id);
+        let lanes: Vec<u32> = ids.iter().filter_map(|id| self.pieces.iter().find(|p| p.id == *id).map(|p| p.group)).collect();
+        let whole = lanes
+            .first()
+            .copied()
+            .filter(|g| *g != UNSORTED && lanes.iter().all(|x| x == g) && self.pieces.iter().filter(|p| p.group == *g).count() == ids.len());
+        match (target, whole) {
+            (Some(t), _) => self.move_pieces(&ids, Some(t)),
+            (None, Some(g)) => {
+                if let Some(group) = self.groups.iter_mut().find(|x| x.id == g) {
+                    group.card = Some(card);
+                }
+                self.edited = true;
+            }
+            (None, None) => {
+                let g = self.new_group();
+                if let Some(group) = self.groups.iter_mut().find(|x| x.id == g) {
+                    group.card = Some(card);
+                }
+                self.move_pieces(&ids, Some(g));
+            }
+        }
+        self.selected = ids.clone();
+        self.selected_group = None;
+        self.queue_clip(store, card, ids, None, s)
+    }
+
+    /// [Claude] 1.0.3: pairs a whole speaker with a person: the lane takes the
+    /// person's name and colour (it joins the person's lane when there is one)
+    /// and its speech is added to the card.
+    pub fn pair(&mut self, store: &mut Store, group: u32, card: u64, s: &FindSettings) -> Vec<Action> {
+        let ids: Vec<u64> = self.pieces.iter().filter(|p| p.group == group).map(|p| p.id).collect();
+        if group == UNSORTED {
+            return self.assign(store, card, ids, s);
+        }
+        if ids.is_empty() || store.card(card).is_none() {
+            return Vec::new();
+        }
+        self.remember();
+        let lane = match self.groups.iter().find(|g| g.card == Some(card) && g.id != group).map(|g| g.id) {
+            Some(other) => {
+                self.merge(group, other);
+                other
+            }
+            None => {
+                if let Some(g) = self.groups.iter_mut().find(|g| g.id == group) {
+                    g.card = Some(card);
+                }
+                group
+            }
+        };
+        self.edited = true;
+        self.selected.clear();
+        self.selected_group = Some(lane);
+        self.queue_clip(store, card, ids, None, s)
+    }
+
+    /// Adds speech to a card now, or once the clip being made is ready.
+    fn queue_clip(&mut self, store: &mut Store, card: u64, ids: Vec<u64>, whole: Option<u32>, s: &FindSettings) -> Vec<Action> {
+        let name = store.card(card).map(|c| c.name.clone()).unwrap_or_default();
+        if !self.voiceprint_path.exists() {
+            return vec![Action::Note(format!("Given to {name}. Download the voiceprint model (People tab) so {name}'s card can learn this voice."))];
+        }
+        if self.clip_busy {
+            self.pending_clips.push_back((card, ids, whole));
+            return vec![Action::Note(format!("Given to {name}. The speech is added to the card once the clip being made is ready."))];
+        }
+        self.add_to_card(store, Some(card), ids, whole, s)
+    }
+
+    /// [Claude] 1.0.3: renames a speaker. A speaker paired with a card
+    /// renames the card. Returns true when the cards changed.
+    pub fn rename_group(&mut self, store: &mut Store, id: u32, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        let card = self.group(id).and_then(|g| g.card).filter(|c| store.card(*c).is_some());
+        if let Some(card) = card {
+            let old = store.card(card).map(|c| c.name.clone()).unwrap_or_default();
+            if old != name {
+                self.remember_step(Undo::CardName { id: card, name: old });
+                if let Some(c) = store.card_mut(card) {
+                    c.name = name.to_owned();
+                }
+                return true;
+            }
+            return false;
+        }
+        if self.group(id).is_some_and(|g| g.label != name) {
+            self.remember();
+            if let Some(g) = self.groups.iter_mut().find(|g| g.id == id) {
+                g.label = name.to_owned();
+            }
+            self.edited = true;
+        }
+        false
+    }
+
+    /// [Claude] 1.0.3: the bar over the lanes: what is selected and what can
+    /// be done with it, each with its key.
+    pub fn toolbar(&mut self, ui: &mut egui::Ui, now: f64, store: &mut Store, s: &FindSettings) -> Vec<Action> {
+        let mut actions = Vec::new();
+        if self.groups.is_empty() {
+            return actions;
+        }
+        let chosen = self.chosen();
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            let what = if !self.selected.is_empty() {
+                format!("{} piece{} selected", self.selected.len(), if self.selected.len() == 1 { "" } else { "s" })
+            } else if let Some(g) = self.selected_group {
+                format!("{} selected", self.group_look(g, store).0)
+            } else {
+                "Click a piece to select it (Shift or Ctrl: more)".to_owned()
+            };
+            ui.label(RichText::new(what).size(11.0).color(if chosen.is_empty() { theme::muted() } else { SELECTED }));
+            ui.add_space(6.0);
+            let some = !chosen.is_empty();
+            if ui.add_enabled(some, egui::Button::new("▶ Play")).on_hover_text("Play the selected pieces one after another (P plays the marked part)").clicked() {
+                let mut ranges: Vec<(f64, f64)> = self.pieces.iter().filter(|p| chosen.contains(&p.id)).map(|p| (p.start, p.end)).collect();
+                ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
+                actions.push(Action::PlayAll(ranges));
+            }
+            let can_cut = !self.cut_targets(now).is_empty();
+            let cut_hint = "Cut in two at the playhead (C): the selected pieces, or every piece under the playhead";
+            if ui.add_enabled(can_cut, egui::Button::new("✂ Cut")).on_hover_text(cut_hint).on_disabled_hover_text("Put the playhead inside a piece to cut it there (C)").clicked() {
+                self.cut(now, s);
+            }
+            if ui.add_enabled(some, egui::Button::new("🗑 Delete")).on_hover_text("Delete the selected pieces (Delete key). Ctrl+Z brings them back.").clicked() {
+                self.delete_chosen();
+            }
+            let give = ui.add_enabled_ui(some, |ui| {
+                ui.menu_button("Give to ▾", |ui| {
+                    ui.set_min_width(180.0);
+                    let cards: Vec<(usize, u64, String)> = store.cards.iter().enumerate().map(|(i, c)| (i + 1, c.id, c.name.clone())).collect();
+                    for (number, card, name) in cards {
+                        let label = if number <= 9 { format!("{number}  {name}") } else { name };
+                        if ui.button(label).clicked() {
+                            actions.extend(self.give(store, card, s));
+                            ui.close_menu();
+                        }
+                    }
+                    if ui.button("New person").clicked() {
+                        let card = store.add_card(None, None);
+                        actions.push(Action::NewCard(card));
+                        actions.push(Action::Changed);
+                        actions.extend(self.give(store, card, s));
+                        ui.close_menu();
+                    }
+                })
+            });
+            give.response.on_hover_text("Give the selection to a person: press their number (1–9), or drag the pieces onto their card in People");
+            if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("↶ Undo")).on_hover_text("Take back the last change (Ctrl+Z)").clicked() {
+                actions.push(Action::Undo);
+            }
+        });
+        actions
+    }
+
+    /// [Claude] 1.0.3: gives what is chosen to a card: a whole selected
+    /// speaker is paired, selected pieces are assigned.
+    pub fn give(&mut self, store: &mut Store, card: u64, s: &FindSettings) -> Vec<Action> {
+        match (self.selected.is_empty(), self.selected_group) {
+            (true, Some(g)) => self.pair(store, g, card, s),
+            _ => {
+                let ids = self.selected.clone();
+                self.assign(store, card, ids, s)
+            }
+        }
+    }
+
     fn merge(&mut self, from: u32, into: u32) {
         if from == into {
             return;
@@ -965,7 +1314,11 @@ impl SpeakerFinder {
     }
 
     fn new_group(&mut self) -> u32 {
-        let id = self.next_group.max(1);
+        // [Claude] 1.0.3: never an id a lane already has.
+        let mut id = self.next_group.max(1);
+        while id == UNSORTED || self.groups.iter().any(|g| g.id == id) {
+            id += 1;
+        }
         self.next_group = id + 1;
         let index = self.groups.iter().filter(|g| g.id != UNSORTED).count() as u32;
         let mut label = format!("Speaker {}", letter(index));
@@ -1003,7 +1356,10 @@ impl SpeakerFinder {
         self.pieces.retain(|p| !ids.contains(&p.id));
         let used: Vec<u32> = self.pieces.iter().map(|p| p.group).collect();
         self.groups.retain(|g| used.contains(&g.id));
-        self.map_selected.retain(|id| !ids.contains(id));
+        self.selected.retain(|id| !ids.contains(id));
+        if self.selected_group.is_some_and(|g| !self.groups.iter().any(|x| x.id == g)) {
+            self.selected_group = None;
+        }
         self.edited = true;
         self.refresh_centroids();
     }
@@ -1090,166 +1446,179 @@ impl SpeakerFinder {
 
     // ---------------------------------------------------------------- side
 
-    /// The Speakers side panel: isolation, Find speakers and the speakers.
+    /// The Speakers tab: isolation, Find speakers and the speakers.
     pub fn side(&mut self, ui: &mut egui::Ui, store: &mut Store, s: &mut FindSettings, voiceprint_ready: bool) -> Vec<Action> {
         let mut actions = Vec::new();
         let d = FindSettings::default();
         let have_media = self.original.is_some();
 
-        // Models.
         let need_segment = !self.segmentation_ready();
         let need_isolation = s.isolate && !self.isolation_ready();
+        // [Claude] 1.0.3: the sections sit side by side when the panel is wide.
+        let mut kinds: Vec<u8> = Vec::new();
         if need_segment || need_isolation || self.downloading.is_some() {
-            controls::section_title(ui, "Models");
-            let mut wanted: Vec<&'static model::ModelFile> = Vec::new();
-            if need_segment {
-                ui.label(RichText::new(format!("Find speakers needs the speaker-finding model ({}).", model::SEGMENTATION.size_label)).size(11.0));
-                wanted.push(&model::SEGMENTATION);
-            }
-            if need_isolation {
-                ui.label(RichText::new("Voice isolation needs two models (about 79 MB). You can also switch isolation off below.").size(11.0));
-                wanted.push(&model::ISOLATION_VOCALS);
-                wanted.push(&model::ISOLATION_MUSIC);
-            }
-            if let Some((done, total)) = self.downloading {
-                ui.horizontal(|ui| {
-                    if ui.button("Cancel download").clicked() {
-                        self.download_cancel.store(true, Ordering::Relaxed);
-                    }
-                    ui.add(egui::ProgressBar::new((done as f32 / total.max(1) as f32).clamp(0.0, 1.0)).show_percentage().animate(true));
-                });
-            } else if !wanted.is_empty() && ui.button("Download").on_hover_text("Downloaded once into the models folder and checked before use").clicked() {
-                self.start_download(wanted);
-            }
-            controls::section_divider(ui);
+            kinds.push(0);
         }
-
-        // Voice isolation.
-        controls::section_title(ui, "Voice isolation");
-        if ui.checkbox(&mut s.isolate, "Remove music and background sound").on_hover_text("Strips background music, laughter and sound effects so only voices are left, before finding speakers and making voiceprints. Live lines are cleaned too (Matching side).").changed() && s.isolate && self.isolation_ready() && have_media {
-            self.start_isolation();
+        kinds.extend([1, 2]);
+        if !self.groups.is_empty() {
+            kinds.push(3);
         }
-        ui.add_enabled_ui(s.isolate, |ui| {
-            controls::slider_percent(ui, &mut s.strength, "Strength", "How much of the non-voice sound is removed. Lower it if voices sound thin or robotic.", d.strength);
-            let ready = self.voices.is_some();
-            let mut hear = self.hear;
-            let choices = vec![(Hear::Original, "Original".to_owned()), (Hear::Voices, "Voices only".to_owned())];
-            ui.add_enabled_ui(ready && have_media, |ui| {
-                if controls::dropdown_row(ui, "salin_speakers_hear", "Hear", "Listen to the cleaned voices in the player (with the Strength above) or the original sound.", &mut hear, &choices) {
-                    match hear {
-                        Hear::Voices => actions.extend(self.hear_voices(s)),
-                        Hear::Original => {
-                            self.hear = Hear::Original;
-                            if let Some((original, _)) = self.preview.as_ref().and_then(|p| p.tracks) {
-                                actions.push(Action::SelectTrack(original));
+        controls::flow_sections(ui, "salin_speakers_tab", kinds.len(), 320.0, |ui, i| match kinds[i] {
+            0 => {
+                controls::section_title(ui, "Models");
+                let mut wanted: Vec<&'static model::ModelFile> = Vec::new();
+                if need_segment {
+                    ui.label(RichText::new(format!("Find speakers needs the speaker-finding model ({}).", model::SEGMENTATION.size_label)).size(11.0));
+                    wanted.push(&model::SEGMENTATION);
+                }
+                if need_isolation {
+                    ui.label(RichText::new("Voice isolation needs two models (about 79 MB). You can also switch isolation off below.").size(11.0));
+                    wanted.push(&model::ISOLATION_VOCALS);
+                    wanted.push(&model::ISOLATION_MUSIC);
+                }
+                if let Some((done, total)) = self.downloading {
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancel download").clicked() {
+                            self.download_cancel.store(true, Ordering::Relaxed);
+                        }
+                        ui.add(egui::ProgressBar::new((done as f32 / total.max(1) as f32).clamp(0.0, 1.0)).show_percentage().animate(true));
+                    });
+                } else if !wanted.is_empty() && ui.button("Download").on_hover_text("Downloaded once into the models folder and checked before use").clicked() {
+                    self.start_download(wanted);
+                }
+            }
+            1 => {
+                // Voice isolation.
+                controls::section_title(ui, "Voice isolation");
+                if ui.checkbox(&mut s.isolate, "Remove music and background sound").on_hover_text("Strips background music, laughter and sound effects so only voices are left, before finding speakers and making voiceprints. Live lines are cleaned too (Matching tab).").changed() && s.isolate && self.isolation_ready() && have_media {
+                    self.start_isolation();
+                }
+                ui.add_enabled_ui(s.isolate, |ui| {
+                    controls::slider_percent(ui, &mut s.strength, "Strength", "How much of the non-voice sound is removed. Lower it if voices sound thin or robotic.", d.strength);
+                    let ready = self.voices.is_some();
+                    let mut hear = self.hear;
+                    let choices = vec![(Hear::Original, "Original".to_owned()), (Hear::Voices, "Voices only".to_owned())];
+                    ui.add_enabled_ui(ready && have_media, |ui| {
+                        if controls::dropdown_row(ui, "salin_speakers_hear", "Hear", "Listen to the cleaned voices in the player (with the Strength above) or the original sound.", &mut hear, &choices) {
+                            match hear {
+                                Hear::Voices => actions.extend(self.hear_voices(s)),
+                                Hear::Original => {
+                                    self.hear = Hear::Original;
+                                    if let Some((original, _)) = self.preview.as_ref().and_then(|p| p.tracks) {
+                                        actions.push(Action::SelectTrack(original));
+                                    }
+                                }
                             }
                         }
+                    });
+                    let status = if !have_media {
+                        ("Open a file to clean its voices.".to_owned(), theme::muted())
+                    } else if let Some(p) = self.isolating {
+                        (format!("Cleaning the voices… {:.0}%", p * 100.0), theme::muted())
+                    } else if let Some(error) = &self.isolate_error {
+                        (format!("Isolation failed: {error}"), BAD)
+                    } else if ready {
+                        ("Voices cleaned.".to_owned(), theme::muted())
+                    } else if !self.isolation_ready() {
+                        ("Download the isolation models to use this.".to_owned(), WARN)
+                    } else {
+                        ("".to_owned(), theme::muted())
+                    };
+                    if !status.0.is_empty() {
+                        ui.label(RichText::new(status.0).size(10.0).color(status.1));
+                    }
+                    if self.isolating.is_some() {
+                        ctx_repaint(ui);
+                    }
+                });
+                if s.isolate && have_media && self.voices.is_none() && self.isolating.is_none() && self.isolation_ready() && self.isolate_error.is_none() && self.downloading.is_none() {
+                    self.start_isolation();
+                }
+
+            }
+            2 => {
+                // Find speakers.
+                controls::section_title(ui, "Find speakers");
+                let mut count_choices: Vec<(u32, String)> = vec![(0, "Automatic".to_owned())];
+                count_choices.extend((1..=15).map(|n| (n, format!("{n}"))));
+                controls::dropdown_row(ui, "salin_speakers_count", "Speakers", "How many people talk in the file. Automatic finds out; a fixed number (for example 4 members + 1 host = 5) groups much more accurately.", &mut s.speakers, &count_choices);
+                ui.add_enabled_ui(s.speakers == 0, |ui| {
+                    controls::slider_percent(ui, &mut s.strictness, "Strictness", "Higher keeps similar voices apart but may split one person into two speakers. Lower joins them but may merge two people. Only used with Automatic.", d.strictness);
+                });
+                controls::slider_f32(ui, &mut s.shortest, 0.2..=3.0, 0.1, "Shortest", " s", "Pieces shorter than this are left out (\"eh?\", laughs).", d.shortest);
+                controls::slider_f32(ui, &mut s.gap, 0.0..=3.0, 0.1, "Fill gaps", " s", "A silence shorter than this inside one person's speech doesn't split it into two pieces.", d.gap);
+                controls::slider_f32(ui, &mut s.padding, 0.0..=0.5, 0.05, "Padding", " s", "A little extra before and after each piece so words aren't clipped.", d.padding);
+                let overlap_choices = vec![(OverlapMode::Skip, "Leave out".to_owned()), (OverlapMode::Keep, "Use".to_owned())];
+                controls::dropdown_row(ui, "salin_speakers_overlap", "Overlaps", "Where two people talk at once. Leave out keeps each voice clean (recommended); Use keeps that speech in the voiceprints.", &mut s.overlap, &overlap_choices);
+                controls::slider_f32(ui, &mut s.smallest_group, 0.0..=20.0, 0.5, "Smallest", " s", "Speakers with less speech than this go to Unsorted (often laughter or noise). Move their pieces by right-clicking them.", d.smallest_group);
+                let detail_choices = vec![(ScanDetail::Fast, "Fast".to_owned()), (ScanDetail::Normal, "Normal".to_owned()), (ScanDetail::Fine, "Fine".to_owned())];
+                controls::dropdown_row(ui, "salin_speakers_detail", "Scan detail", "How closely the file is looked at. Fine catches quick back-and-forth best but takes about twice as long as Normal.", &mut s.detail, &detail_choices);
+                controls::slider_percent(ui, &mut s.link_at, "Same voice?", "Speakers at least this alike get a link on the lanes with a Merge button.", d.link_at);
+                ui.checkbox(&mut s.badges, "Wave badges on the video").on_hover_text("A coloured badge with a moving wave for whoever is talking, so you can match the voice to the face.");
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    let can = have_media && self.segmentation_ready() && voiceprint_ready && self.finding.is_none();
+                    let hint = if !voiceprint_ready {
+                        "Download the voiceprint model first (People tab)"
+                    } else if !self.segmentation_ready() {
+                        "Download the speaker-finding model first"
+                    } else {
+                        "Find who speaks when in the whole file"
+                    };
+                    if ui.add_enabled(can, egui::Button::new(RichText::new("Find speakers").strong())).on_hover_text(hint).on_disabled_hover_text(hint).clicked() {
+                        actions.extend(self.start_find(s));
+                    }
+                    if let Some((text, p)) = &self.finding {
+                        ui.add(egui::ProgressBar::new(*p).desired_width(110.0).show_percentage());
+                        ui.label(RichText::new(text).size(10.0).color(theme::muted()));
+                        if ui.small_button("Cancel").clicked() {
+                            self.cancel_work();
+                        }
+                        ctx_repaint(ui);
+                    }
+                });
+                if let Some((key, _)) = &self.analysis {
+                    let cleaned = s.isolate && self.voices.is_some();
+                    if *key != AnalysisKey::of(s, cleaned) && self.finding.is_none() {
+                        ui.label(RichText::new("Scan detail or isolation changed: press Find speakers again to use them.").size(10.0).color(WARN));
                     }
                 }
-            });
-            let status = if !have_media {
-                ("Open a file to clean its voices.".to_owned(), theme::muted())
-            } else if let Some(p) = self.isolating {
-                (format!("Cleaning the voices… {:.0}%", p * 100.0), theme::muted())
-            } else if let Some(error) = &self.isolate_error {
-                (format!("Isolation failed: {error}"), BAD)
-            } else if ready {
-                ("Voices cleaned.".to_owned(), theme::muted())
-            } else if !self.isolation_ready() {
-                ("Download the isolation models to use this.".to_owned(), WARN)
-            } else {
-                ("".to_owned(), theme::muted())
-            };
-            if !status.0.is_empty() {
-                ui.label(RichText::new(status.0).size(10.0).color(status.1));
-            }
-            if self.isolating.is_some() {
-                ctx_repaint(ui);
-            }
-        });
-        if s.isolate && have_media && self.voices.is_none() && self.isolating.is_none() && self.isolation_ready() && self.isolate_error.is_none() && self.downloading.is_none() {
-            self.start_isolation();
-        }
-        controls::section_divider(ui);
-
-        // Find speakers.
-        controls::section_title(ui, "Find speakers");
-        let mut count_choices: Vec<(u32, String)> = vec![(0, "Automatic".to_owned())];
-        count_choices.extend((1..=15).map(|n| (n, format!("{n}"))));
-        controls::dropdown_row(ui, "salin_speakers_count", "Speakers", "How many people talk in the file. Automatic finds out; a fixed number (for example 4 members + 1 host = 5) groups much more accurately.", &mut s.speakers, &count_choices);
-        ui.add_enabled_ui(s.speakers == 0, |ui| {
-            controls::slider_percent(ui, &mut s.strictness, "Strictness", "Higher keeps similar voices apart but may split one person into two speakers. Lower joins them but may merge two people. Only used with Automatic.", d.strictness);
-        });
-        controls::slider_f32(ui, &mut s.shortest, 0.2..=3.0, 0.1, "Shortest", " s", "Pieces shorter than this are left out (\"eh?\", laughs).", d.shortest);
-        controls::slider_f32(ui, &mut s.gap, 0.0..=3.0, 0.1, "Fill gaps", " s", "A silence shorter than this inside one person's speech doesn't split it into two pieces.", d.gap);
-        controls::slider_f32(ui, &mut s.padding, 0.0..=0.5, 0.05, "Padding", " s", "A little extra before and after each piece so words aren't clipped.", d.padding);
-        let overlap_choices = vec![(OverlapMode::Skip, "Leave out".to_owned()), (OverlapMode::Keep, "Use".to_owned())];
-        controls::dropdown_row(ui, "salin_speakers_overlap", "Overlaps", "Where two people talk at once. Leave out keeps each voice clean (recommended); Use keeps that speech in the voiceprints.", &mut s.overlap, &overlap_choices);
-        controls::slider_f32(ui, &mut s.smallest_group, 0.0..=20.0, 0.5, "Smallest", " s", "Speakers with less speech than this go to Unsorted (often laughter or noise). Move their pieces by right-clicking them.", d.smallest_group);
-        let detail_choices = vec![(ScanDetail::Fast, "Fast".to_owned()), (ScanDetail::Normal, "Normal".to_owned()), (ScanDetail::Fine, "Fine".to_owned())];
-        controls::dropdown_row(ui, "salin_speakers_detail", "Scan detail", "How closely the file is looked at. Fine catches quick back-and-forth best but takes about twice as long as Normal.", &mut s.detail, &detail_choices);
-        controls::slider_percent(ui, &mut s.link_at, "Same voice?", "Speakers at least this alike get a link on the lanes with a Merge button.", d.link_at);
-        ui.checkbox(&mut s.badges, "Wave badges on the video").on_hover_text("A coloured badge with a moving wave for whoever is talking, so you can match the voice to the face.");
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            let can = have_media && self.segmentation_ready() && voiceprint_ready && self.finding.is_none();
-            let hint = if !voiceprint_ready {
-                "Download the voiceprint model first (People side panel)"
-            } else if !self.segmentation_ready() {
-                "Download the speaker-finding model first"
-            } else {
-                "Find who speaks when in the whole file"
-            };
-            if ui.add_enabled(can, egui::Button::new(RichText::new("Find speakers").strong())).on_hover_text(hint).on_disabled_hover_text(hint).clicked() {
-                actions.extend(self.start_find(s));
-            }
-            if let Some((text, p)) = &self.finding {
-                ui.add(egui::ProgressBar::new(*p).desired_width(110.0).show_percentage());
-                ui.label(RichText::new(text).size(10.0).color(theme::muted()));
-                if ui.small_button("Cancel").clicked() {
-                    self.cancel_work();
+                let settings_changed = self.applied.as_ref().is_some_and(|(applied, _)| *applied != s.grouping());
+                if self.edited && settings_changed {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Settings changed.").size(10.0).color(WARN));
+                        if ui.small_button("Apply").on_hover_text("Group again with the new settings. This replaces your changes to the lanes (Ctrl+Z brings them back).").clicked() {
+                            self.remember();
+                            self.regroup(s);
+                        }
+                    });
                 }
-                ctx_repaint(ui);
+                if let Some(p) = self.prints_busy {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Making each piece's voiceprint (for the map and the checks)…").size(10.0).color(theme::muted()));
+                        ui.add(egui::ProgressBar::new(p).desired_width(60.0));
+                    });
+                    ctx_repaint(ui);
+                }
+                if self.clip_busy || self.downloading.is_some() {
+                    ctx_repaint(ui);
+                }
+
+            }
+            _ => {
+                // The speakers found.
+                {
+                    ui.horizontal(|ui| {
+                        controls::section_title(ui, "Speakers");
+                        ui.label(RichText::new(self.summary()).size(10.0).color(theme::muted()));
+                    });
+                    let ids: Vec<u32> = self.groups.iter().map(|g| g.id).collect();
+                    for id in ids {
+                        actions.extend(self.group_row(ui, store, id, s));
+                    }
+                }
             }
         });
-        if let Some((key, _)) = &self.analysis {
-            let cleaned = s.isolate && self.voices.is_some();
-            if *key != AnalysisKey::of(s, cleaned) && self.finding.is_none() {
-                ui.label(RichText::new("Scan detail or isolation changed: press Find speakers again to use them.").size(10.0).color(WARN));
-            }
-        }
-        let settings_changed = self.applied.as_ref().is_some_and(|(applied, _)| *applied != s.grouping());
-        if self.edited && settings_changed {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new("Settings changed.").size(10.0).color(WARN));
-                if ui.small_button("Apply").on_hover_text("Group again with the new settings. This replaces your changes to the lanes.").clicked() {
-                    self.regroup(s);
-                }
-            });
-        }
-        if let Some(p) = self.prints_busy {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Making each piece's voiceprint (for the map and the checks)…").size(10.0).color(theme::muted()));
-                ui.add(egui::ProgressBar::new(p).desired_width(60.0));
-            });
-            ctx_repaint(ui);
-        }
-        if self.clip_busy || self.downloading.is_some() {
-            ctx_repaint(ui);
-        }
-
-        // The speakers found.
-        if !self.groups.is_empty() {
-            controls::section_divider(ui);
-            ui.horizontal(|ui| {
-                controls::section_title(ui, "Speakers");
-                ui.label(RichText::new(self.summary()).size(10.0).color(theme::muted()));
-            });
-            let ids: Vec<u32> = self.groups.iter().map(|g| g.id).collect();
-            for id in ids {
-                actions.extend(self.group_row(ui, store, id, s));
-            }
-        }
         actions
     }
 
@@ -1268,8 +1637,38 @@ impl SpeakerFinder {
                 ui.horizontal(|ui| {
                     let (dot, _) = ui.allocate_exact_size(Vec2::new(10.0, 10.0), Sense::hover());
                     ui.painter().rect_filled(dot, 0.0, color);
-                    if ui.add(egui::Label::new(RichText::new(&name).color(color).strong()).sense(Sense::click())).on_hover_text("Click to select this speaker's lane").clicked() {
-                        self.selected_group = if selected { None } else { Some(id) };
+                    // [Claude] 1.0.3: click selects, double-click renames, drag pairs.
+                    let renaming = matches!(&self.renaming, Some((Rename::Speaker(g), _)) if *g == id);
+                    if renaming {
+                        if let Some((_, text)) = &mut self.renaming {
+                            let mut text_now = text.clone();
+                            let done = controls::rename_box(ui, None, &mut text_now);
+                            *text = text_now.clone();
+                            if let Some(keep) = done {
+                                self.renaming = None;
+                                if keep && self.rename_group(store, id, &text_now) {
+                                    actions.push(Action::Changed);
+                                }
+                            }
+                        }
+                    } else {
+                        let label = ui.add(egui::Label::new(RichText::new(&name).color(color).strong()).sense(Sense::click_and_drag()));
+                        if label.double_clicked() {
+                            self.renaming = Some((Rename::Speaker(id), name.clone()));
+                        } else if label.clicked() {
+                            self.selected_group = if selected { None } else { Some(id) };
+                            self.selected.clear();
+                        }
+                        if label.drag_started() {
+                            egui::DragAndDrop::set_payload(ui.ctx(), SpeakerDrag(id));
+                        }
+                        if label.dragged() {
+                            drag_hint(ui, &format!("{name}: drop on a person to pair, or on another lane to merge"));
+                        }
+                        label.on_hover_text("Click: select this speaker · Double-click or F2: rename · Drag onto a person (People) to pair them");
+                    }
+                    if let Some(number) = self.group(id).and_then(|g| g.card).and_then(|c| store.cards.iter().position(|x| x.id == c)) {
+                        ui.label(RichText::new(format!("#{}", number + 1)).size(10.0).color(theme::muted())).on_hover_text("Paired with this person (their number in People)");
                     }
                     if let Some(group) = self.group(id) {
                         if group.card.is_some_and(|c| store.card(c).is_some()) && group.label != name {
@@ -1283,8 +1682,8 @@ impl SpeakerFinder {
                         if self.group(id).and_then(|g| g.card) != Some(card) {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new(format!("Sounds like {card_name} ({:.0}%)", score * 100.0)).size(10.0).color(GOOD_HINT));
-                                if ui.small_button(format!("Add to {card_name}")).on_hover_text("Add this speaker's speech to that VoiceID").clicked() {
-                                    actions.extend(self.add_to_card(store, Some(card), pieces.iter().map(|p| p.0).collect(), Some(id), s));
+                                if ui.small_button(format!("Give to {card_name}")).on_hover_text("Pair this speaker with that person and add the speech to their card").clicked() {
+                                    actions.extend(self.pair(store, id, card, s));
                                 }
                             });
                         }
@@ -1299,31 +1698,46 @@ impl SpeakerFinder {
                     if ui.small_button("▶ Play").on_hover_text("Play this speaker's pieces one after another").clicked() {
                         actions.push(Action::PlayAll(pieces.iter().map(|p| (p.1, p.2)).collect()));
                     }
-                    if id != UNSORTED {
-                        ui.menu_button("Add to VoiceID ▾", |ui| {
-                            if ui.button("New VoiceID").clicked() {
-                                actions.extend(self.add_to_card(store, None, pieces.iter().map(|p| p.0).collect(), Some(id), s));
+                    // [Claude] 1.0.3: Give to pairs the speaker with a person.
+                    ui.menu_button("Give to ▾", |ui| {
+                        ui.set_min_width(180.0);
+                        let cards: Vec<(usize, u64, String)> = store.cards.iter().enumerate().map(|(i, c)| (i + 1, c.id, c.name.clone())).collect();
+                        for (number, card, card_name) in cards {
+                            let label = if number <= 9 { format!("{number}  {card_name}") } else { card_name };
+                            if ui.button(label).clicked() {
+                                actions.extend(self.pair(store, id, card, s));
                                 ui.close_menu();
                             }
-                            let cards: Vec<(u64, String)> = store.cards.iter().map(|c| (c.id, c.name.clone())).collect();
-                            for (card, card_name) in cards {
-                                if ui.button(&card_name).clicked() {
-                                    actions.extend(self.add_to_card(store, Some(card), pieces.iter().map(|p| p.0).collect(), Some(id), s));
-                                    ui.close_menu();
-                                }
-                            }
-                        });
-                    }
+                        }
+                        if ui.button("New person").clicked() {
+                            let card = store.add_card(None, None);
+                            actions.push(Action::NewCard(card));
+                            actions.push(Action::Changed);
+                            actions.extend(self.pair(store, id, card, s));
+                            ui.close_menu();
+                        }
+                    })
+                    .response
+                    .on_hover_text("Pair this speaker with a person: the lane takes their name and the speech is added to their card. Or select the speaker and press the person's number (1–9).");
                     let others: Vec<(u32, String)> = self.groups.iter().filter(|g| g.id != id && g.id != UNSORTED).map(|g| (g.id, self.group_look(g.id, store).0)).collect();
                     if !others.is_empty() {
                         ui.menu_button("Merge into ▾", |ui| {
                             for (other, other_name) in others {
                                 if ui.button(other_name).clicked() {
+                                    self.remember();
                                     self.merge(id, other);
                                     ui.close_menu();
                                 }
                             }
                         });
+                    }
+                    if ui.small_button("✎").on_hover_text("Rename this speaker (double-click its name or F2)").clicked() {
+                        self.renaming = Some((Rename::Speaker(id), name.clone()));
+                    }
+                    if ui.small_button("🗑").on_hover_text("Delete this speaker's pieces. Ctrl+Z brings them back.").clicked() {
+                        let ids: Vec<u64> = pieces.iter().map(|p| p.0).collect();
+                        self.remember();
+                        self.delete_pieces(&ids);
                     }
                 });
         });
@@ -1349,10 +1763,10 @@ impl SpeakerFinder {
         }
         // "Same voice?" links with Merge.
         let links = self.links(s.link_at);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             if links.is_empty() {
-                ui.label(RichText::new("Speaker lanes · click a piece to hear it · drag its edges · right-click for more").size(10.0).color(theme::muted()));
+                ui.label(RichText::new("Speaker lanes · click a piece to select it · double-click: play · drag it to a lane or a person · drag its edges · right-click: more").size(10.0).color(theme::muted()));
             } else {
                 ui.label(RichText::new("Same voice?").size(10.0).color(WARN));
                 for (a, b, score) in links.iter().take(4) {
@@ -1362,6 +1776,7 @@ impl SpeakerFinder {
                     ui.label(RichText::new(format!("↔ {:.0}%", score * 100.0)).size(10.0).color(theme::muted()));
                     ui.label(RichText::new(nb).size(10.0).color(cb));
                     if ui.small_button("Merge").on_hover_text("These two sound alike: make them one speaker").clicked() {
+                        self.remember();
                         self.merge(*b, *a);
                     }
                     ui.add_space(6.0);
@@ -1423,10 +1838,8 @@ impl SpeakerFinder {
                         x += 1.0;
                     }
                     let odd = self.odd(piece).is_some();
-                    let (width, stroke) = if self.selected_piece == Some(piece.id) {
-                        (1.5_f32, Color32::WHITE)
-                    } else if self.map_selected.contains(&piece.id) {
-                        (1.5_f32, SELECTED)
+                    let (width, stroke) = if self.selected.contains(&piece.id) {
+                        (2.0_f32, Color32::WHITE)
                     } else if odd {
                         (1.0_f32, WARN)
                     } else {
@@ -1442,6 +1855,9 @@ impl SpeakerFinder {
                 let label_w = (galley.size().x + 16.0).min(LABEL_WIDTH);
                 let label = Rect::from_min_size(Pos2::new(rect.left() + 2.0, top + 3.0), Vec2::new(label_w, LANE_HEIGHT - 6.0));
                 let selected = self.selected_group == Some(*gid);
+                if selected {
+                    painter.rect_stroke(lane.shrink(0.5), 0.0, Stroke::new(1.0_f32, SELECTED.gamma_multiply(0.6)));
+                }
                 painter.rect_filled(label, 0.0, Color32::from_rgba_unmultiplied(20, 22, 28, 220));
                 painter.rect_filled(Rect::from_min_size(label.min, Vec2::new(3.0, label.height())), 0.0, color);
                 if selected {
@@ -1473,6 +1889,12 @@ impl SpeakerFinder {
                 }
                 best
             };
+            let label_hit = |pos: Pos2| -> Option<u32> {
+                let row = lane_of(pos.y);
+                (pos.x < rect.left() + 2.0 + LABEL_WIDTH && row >= 0).then(|| groups.get(row as usize).copied()).flatten()
+            };
+            let modifiers = ui.input(|i| i.modifiers);
+            let extend = modifiers.shift || modifiers.command;
             if let Some(pos) = response.hover_pos() {
                 let on_label = pos.x < rect.left() + LABEL_WIDTH && lane_of(pos.y) >= 0;
                 match hit(pos, &self.pieces) {
@@ -1488,14 +1910,34 @@ impl SpeakerFinder {
                     ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
                 }
             }
+            // [Claude] 1.0.3: a drag on an edge resizes the piece; on a piece it
+            // moves it (and the other selected pieces); on a name it moves the
+            // whole speaker.
             if response.drag_started() {
                 let origin = ui.input(|i| i.pointer.press_origin()).or_else(|| response.interact_pointer_pos());
+                self.edge_drag = None;
                 if let Some(pos) = origin {
-                    self.edge_drag = match hit(pos, &self.pieces) {
-                        Some((id, true, _)) => Some((id, true)),
-                        Some((id, _, true)) => Some((id, false)),
-                        _ => None,
-                    };
+                    if let Some(gid) = label_hit(pos) {
+                        egui::DragAndDrop::set_payload(ui.ctx(), SpeakerDrag(gid));
+                    } else {
+                        match hit(pos, &self.pieces) {
+                            Some((id, true, _)) => {
+                                self.remember();
+                                self.edge_drag = Some((id, true));
+                            }
+                            Some((id, _, true)) => {
+                                self.remember();
+                                self.edge_drag = Some((id, false));
+                            }
+                            Some((id, false, false)) => {
+                                if !self.selected.contains(&id) {
+                                    self.click_piece(id, extend);
+                                }
+                                egui::DragAndDrop::set_payload(ui.ctx(), PieceDrag(self.selected.clone()));
+                            }
+                            None => {}
+                        }
+                    }
                 }
             }
             if response.dragged() {
@@ -1519,26 +1961,79 @@ impl SpeakerFinder {
                     self.start_prints(Some(vec![id]), s);
                 }
             }
-            if response.clicked() {
+            // Something dragged over the lanes: show where it goes, and drop it.
+            let pointer = ui.ctx().pointer_hover_pos();
+            let released = ui.input(|i| i.pointer.any_released());
+            let over_lane = pointer.filter(|p| rect.contains(*p)).and_then(|p| groups.get(usize::try_from(lane_of(p.y)).ok()?).copied().map(|g| (g, p)));
+            if let Some(PieceDrag(ids)) = egui::DragAndDrop::payload::<PieceDrag>(ui.ctx()).as_deref() {
+                let n = ids.len();
+                drag_hint(ui, &format!("{n} piece{}: drop on a lane to move, or on a person to give", if n == 1 { "" } else { "s" }));
+                if let Some((gid, _)) = over_lane {
+                    let row = groups.iter().position(|g| *g == gid).unwrap_or(0);
+                    let lane = Rect::from_min_size(Pos2::new(rect.left(), rect.top() + row as f32 * LANE_HEIGHT), Vec2::new(rect.width(), LANE_HEIGHT));
+                    painter.rect_stroke(lane.shrink(1.0), 0.0, Stroke::new(1.5_f32, theme::accent()));
+                    if released {
+                        let ids = ids.clone();
+                        if ids.iter().any(|id| self.pieces.iter().any(|p| p.id == *id && p.group != gid)) {
+                            self.remember();
+                            self.move_pieces(&ids, Some(gid));
+                            self.selected = ids;
+                        }
+                        egui::DragAndDrop::clear_payload(ui.ctx());
+                    }
+                }
+            }
+            if let Some(SpeakerDrag(from)) = egui::DragAndDrop::payload::<SpeakerDrag>(ui.ctx()).as_deref().map(|d| SpeakerDrag(d.0)) {
+                drag_hint(ui, &format!("{}: drop on a person to pair, or on another lane to merge", self.group_look(from, store).0));
+                if let Some((gid, _)) = over_lane.filter(|(g, _)| *g != from) {
+                    let row = groups.iter().position(|g| *g == gid).unwrap_or(0);
+                    let lane = Rect::from_min_size(Pos2::new(rect.left(), rect.top() + row as f32 * LANE_HEIGHT), Vec2::new(rect.width(), LANE_HEIGHT));
+                    painter.rect_stroke(lane.shrink(1.0), 0.0, Stroke::new(1.5_f32, theme::accent()));
+                    if released {
+                        self.remember();
+                        self.merge(from, gid);
+                        self.selected_group = Some(gid);
+                        egui::DragAndDrop::clear_payload(ui.ctx());
+                    }
+                }
+            }
+            // Clicks: select (Shift/Ctrl: add), double-click: play or rename.
+            if response.double_clicked() {
                 if let Some(pos) = response.interact_pointer_pos() {
-                    let row = lane_of(pos.y);
-                    if pos.x < rect.left() + LABEL_WIDTH && row >= 0 && (row as usize) < groups.len() && pos.x < rect.left() + 2.0 + LABEL_WIDTH {
-                        let gid = groups[row as usize];
-                        self.selected_group = if self.selected_group == Some(gid) { None } else { Some(gid) };
+                    if let Some(gid) = label_hit(pos) {
+                        let name = self.group_look(gid, store).0;
+                        self.renaming = Some((Rename::Speaker(gid), name));
                     } else if let Some((id, _, _)) = hit(pos, &self.pieces) {
-                        self.selected_piece = Some(id);
                         if let Some(piece) = self.pieces.iter().find(|p| p.id == id) {
                             actions.push(Action::Play(piece.start, piece.end));
                         }
+                    }
+                }
+            } else if response.clicked() {
+                if let Some(pos) = response.interact_pointer_pos() {
+                    if let Some(gid) = label_hit(pos) {
+                        self.selected_group = if self.selected_group == Some(gid) { None } else { Some(gid) };
+                        self.selected.clear();
+                    } else if let Some((id, _, _)) = hit(pos, &self.pieces) {
+                        self.click_piece(id, extend);
+                        actions.push(Action::Seek(view.t(pos.x).max(0.0)));
                     } else {
+                        if !extend {
+                            self.selected.clear();
+                            self.selected_group = None;
+                        }
                         actions.push(Action::Seek(view.t(pos.x).max(0.0)));
                     }
                 }
             }
             if response.secondary_clicked() {
-                self.context_piece = response.interact_pointer_pos().and_then(|pos| hit(pos, &self.pieces)).map(|h| h.0);
+                let pos = response.interact_pointer_pos();
+                self.context_piece = pos.and_then(|pos| hit(pos, &self.pieces)).map(|h| h.0);
+                self.context_time = pos.map(|p| view.t(p.x).max(0.0));
                 if let Some(id) = self.context_piece {
-                    self.selected_piece = Some(id);
+                    if !self.selected.contains(&id) {
+                        self.click_piece(id, false);
+                    }
                 }
             }
             let hover_text = response.hover_pos().and_then(|pos| hit(pos, &self.pieces)).and_then(|(id, _, _)| {
@@ -1548,23 +2043,44 @@ impl SpeakerFinder {
                 if let Some(score) = self.odd(piece) {
                     text.push_str(&format!("\n⚠ only {:.0}% like the rest of {name}: maybe someone else", score * 100.0));
                 }
-                text.push_str("\nClick: play · Drag an edge: adjust · Right-click: move, add to a VoiceID, delete");
+                text.push_str("\nClick: select (Shift/Ctrl: more) · Double-click: play · Drag: move to a lane or a person · Edges: adjust · C: cut at the playhead · Delete · 1–9: give to a person · Right-click: more");
                 Some(text)
             });
             let response = match hover_text {
                 Some(text) => response.on_hover_text(text),
-                None => response.on_hover_text("Click: go there · Click a name: select the speaker · Wheel: zoom (Shift: scroll)"),
+                None => response.on_hover_text("Click: go there · Click a name: select the speaker · Double-click a name: rename · Drag a name onto a person: pair · Wheel: zoom (Shift: scroll)"),
             };
             if let Some(id) = self.context_piece {
-                let cards: Vec<(u64, String)> = store.cards.iter().map(|c| (c.id, c.name.clone())).collect();
+                let cards: Vec<(usize, u64, String)> = store.cards.iter().enumerate().map(|(i, c)| (i + 1, c.id, c.name.clone())).collect();
                 let targets: Vec<(u32, String)> = self.groups.iter().map(|g| (g.id, self.group_look(g.id, store).0)).collect();
+                let at = self.context_time.unwrap_or(0.0);
+                let can_cut = self.pieces.iter().any(|p| p.id == id && at > p.start + MIN_CUT && at < p.end - MIN_CUT);
+                let count = self.selected.len().max(1);
+                let many = if count > 1 { format!(" ({count} pieces)") } else { String::new() };
                 let mut menu_actions: Vec<MenuChoice> = Vec::new();
                 response.context_menu(|ui| {
                     if ui.button("Play").clicked() {
                         menu_actions.push(MenuChoice::Play);
                         ui.close_menu();
                     }
-                    ui.menu_button("Move to", |ui| {
+                    if ui.add_enabled(can_cut, egui::Button::new("✂ Cut here")).on_hover_text("Cut this piece in two where you right-clicked").clicked() {
+                        menu_actions.push(MenuChoice::Cut(at));
+                        ui.close_menu();
+                    }
+                    ui.menu_button(format!("Give to{many}"), |ui| {
+                        for (number, card, name) in &cards {
+                            let label = if *number <= 9 { format!("{number}  {name}") } else { name.clone() };
+                            if ui.button(label).clicked() {
+                                menu_actions.push(MenuChoice::Card(Some(*card)));
+                                ui.close_menu();
+                            }
+                        }
+                        if ui.button("New person").clicked() {
+                            menu_actions.push(MenuChoice::Card(None));
+                            ui.close_menu();
+                        }
+                    });
+                    ui.menu_button(format!("Move to lane{many}"), |ui| {
                         for (gid, name) in &targets {
                             if ui.button(name).clicked() {
                                 menu_actions.push(MenuChoice::Move(Some(*gid)));
@@ -1576,33 +2092,73 @@ impl SpeakerFinder {
                             ui.close_menu();
                         }
                     });
-                    ui.menu_button("Add to VoiceID", |ui| {
-                        if ui.button("New VoiceID").clicked() {
-                            menu_actions.push(MenuChoice::Card(None));
-                            ui.close_menu();
-                        }
-                        for (card, name) in &cards {
-                            if ui.button(name).clicked() {
-                                menu_actions.push(MenuChoice::Card(Some(*card)));
-                                ui.close_menu();
-                            }
-                        }
-                    });
-                    if ui.button("Delete piece").clicked() {
+                    if ui.button("Rename speaker").clicked() {
+                        menu_actions.push(MenuChoice::Rename);
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button(format!("🗑 Delete{many}")).clicked() {
                         menu_actions.push(MenuChoice::Delete);
                         ui.close_menu();
                     }
                 });
                 for choice in menu_actions {
+                    let ids = if self.selected.contains(&id) { self.selected.clone() } else { vec![id] };
                     match choice {
                         MenuChoice::Play => {
-                            if let Some(p) = self.pieces.iter().find(|p| p.id == id) {
-                                actions.push(Action::Play(p.start, p.end));
+                            let mut ranges: Vec<(f64, f64)> = self.pieces.iter().filter(|p| ids.contains(&p.id)).map(|p| (p.start, p.end)).collect();
+                            ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
+                            actions.push(Action::PlayAll(ranges));
+                        }
+                        MenuChoice::Cut(at) => {
+                            self.selected = vec![id];
+                            self.cut(at, s);
+                        }
+                        MenuChoice::Move(to) => {
+                            self.remember();
+                            self.move_pieces(&ids, to);
+                        }
+                        MenuChoice::Card(card) => {
+                            let card = match card {
+                                Some(card) => card,
+                                None => {
+                                    let card = store.add_card(None, None);
+                                    actions.push(Action::NewCard(card));
+                                    actions.push(Action::Changed);
+                                    card
+                                }
+                            };
+                            actions.extend(self.assign(store, card, ids, s));
+                        }
+                        MenuChoice::Rename => {
+                            if let Some(piece) = self.pieces.iter().find(|p| p.id == id) {
+                                let gid = piece.group;
+                                self.renaming = Some((Rename::Speaker(gid), self.group_look(gid, store).0));
                             }
                         }
-                        MenuChoice::Move(to) => self.move_pieces(&[id], to),
-                        MenuChoice::Card(card) => actions.extend(self.add_to_card(store, card, vec![id], None, s)),
-                        MenuChoice::Delete => self.delete_pieces(&[id]),
+                        MenuChoice::Delete => {
+                            self.remember();
+                            self.delete_pieces(&ids);
+                        }
+                    }
+                }
+            }
+            // The speaker name being typed in place, over its lane label.
+            if let Some((Rename::Speaker(gid), _)) = &self.renaming {
+                let gid = *gid;
+                if let Some(row) = groups.iter().position(|g| *g == gid) {
+                    let top = rect.top() + row as f32 * LANE_HEIGHT;
+                    let field = Rect::from_min_size(Pos2::new(rect.left() + 2.0, top + 2.0), Vec2::new(LABEL_WIDTH.max(140.0), LANE_HEIGHT - 4.0));
+                    if let Some((_, text)) = &mut self.renaming {
+                        let mut text_now = text.clone();
+                        let done = controls::rename_box(ui, Some(field), &mut text_now);
+                        *text = text_now.clone();
+                        if let Some(keep) = done {
+                            self.renaming = None;
+                            if keep && self.rename_group(store, gid, &text_now) {
+                                actions.push(Action::Changed);
+                            }
+                        }
                     }
                 }
             }
@@ -1668,12 +2224,12 @@ impl SpeakerFinder {
         self.map_cache.2.clone()
     }
 
-    /// The voice map side panel.
+    /// The voice map tab.
     pub fn map(&mut self, ui: &mut egui::Ui, store: &mut Store, s: &FindSettings) -> Vec<Action> {
         let mut actions = Vec::new();
         controls::section_title(ui, "Voice map");
         if self.pieces.is_empty() {
-            ui.label(RichText::new("Press Find speakers (Speakers side panel) first. Every piece then shows up here as a dot; pieces that sound alike sit close together.").size(11.0).color(theme::muted()));
+            ui.label(RichText::new("Press Find speakers (Media, under the timeline, or the Speakers tab) first. Every piece then shows up here as a dot; pieces that sound alike sit close together.").size(11.0).color(theme::muted()));
             return actions;
         }
         let points = self.map_points();
@@ -1683,7 +2239,8 @@ impl SpeakerFinder {
             return actions;
         }
         ui.label(RichText::new("Each dot is a piece, coloured by speaker. Two colours mixed together: probably one person, or two very alike voices. A dot far from its colour: probably given to the wrong speaker. Drag to circle dots, click one to hear it.").size(10.0).color(theme::muted()));
-        let size = ui.available_width().min(320.0);
+        // [Claude] 1.0.3: the map grows with its panel.
+        let size = ui.available_width().min((ui.available_height() - 60.0).max(240.0)).min(900.0).max(120.0);
         let (rect, response) = ui.allocate_exact_size(Vec2::new(size, size), Sense::click_and_drag());
         self.map_rect = rect;
         let painter = ui.painter_at(rect);
@@ -1712,7 +2269,7 @@ impl SpeakerFinder {
             let Some(piece) = self.pieces.iter().find(|p| p.id == *id) else { continue };
             let (_, color) = self.group_look(piece.group, store);
             painter.circle_filled(*pos, 3.5, color);
-            if self.map_selected.contains(id) || self.selected_piece == Some(*id) {
+            if self.selected.contains(id) {
                 painter.circle_stroke(*pos, 5.5, Stroke::new(1.5_f32, Color32::WHITE));
             } else if self.odd(piece).is_some() {
                 painter.circle_stroke(*pos, 5.5, Stroke::new(1.0_f32, WARN));
@@ -1735,18 +2292,20 @@ impl SpeakerFinder {
         if response.drag_stopped() {
             let lasso = std::mem::take(&mut self.lasso);
             if lasso.len() >= 3 {
-                self.map_selected = screen.iter().filter(|(_, p)| inside(&lasso, *p)).map(|(id, _)| *id).collect();
+                self.selected = screen.iter().filter(|(_, p)| inside(&lasso, *p)).map(|(id, _)| *id).collect();
+                self.selected_group = None;
             }
         }
         if response.clicked() {
             match response.interact_pointer_pos().and_then(nearest) {
                 Some(id) => {
-                    self.selected_piece = Some(id);
+                    let extend = ui.input(|i| i.modifiers.shift || i.modifiers.command);
+                    self.click_piece(id, extend);
                     if let Some(piece) = self.pieces.iter().find(|p| p.id == id) {
                         actions.push(Action::Play(piece.start, piece.end));
                     }
                 }
-                None => self.map_selected.clear(),
+                None => self.selected.clear(),
             }
         }
         if let Some(id) = response.hover_pos().and_then(nearest) {
@@ -1763,45 +2322,55 @@ impl SpeakerFinder {
                 ui.label(RichText::new(format!("● {name}")).size(10.0).color(color));
             }
         });
-        if !self.map_selected.is_empty() {
+        if !self.selected.is_empty() {
             controls::section_divider(ui);
-            let selected = self.map_selected.clone();
-            ui.label(RichText::new(format!("{} piece{} circled", selected.len(), if selected.len() == 1 { "" } else { "s" })).size(11.0));
+            let selected = self.selected.clone();
+            ui.label(RichText::new(format!("{} piece{} selected", selected.len(), if selected.len() == 1 { "" } else { "s" })).size(11.0));
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 3.0;
                 let targets: Vec<(u32, String)> = self.groups.iter().map(|g| (g.id, self.group_look(g.id, store).0)).collect();
-                ui.menu_button("Move to ▾", |ui| {
+                ui.menu_button("Give to ▾", |ui| {
+                    let cards: Vec<(usize, u64, String)> = store.cards.iter().enumerate().map(|(i, c)| (i + 1, c.id, c.name.clone())).collect();
+                    for (number, card, name) in cards {
+                        let label = if number <= 9 { format!("{number}  {name}") } else { name };
+                        if ui.button(label).clicked() {
+                            actions.extend(self.assign(store, card, selected.clone(), s));
+                            ui.close_menu();
+                        }
+                    }
+                    if ui.button("New person").clicked() {
+                        let card = store.add_card(None, None);
+                        actions.push(Action::NewCard(card));
+                        actions.push(Action::Changed);
+                        actions.extend(self.assign(store, card, selected.clone(), s));
+                        ui.close_menu();
+                    }
+                });
+                ui.menu_button("Move to lane ▾", |ui| {
                     for (gid, name) in &targets {
                         if ui.button(name).clicked() {
+                            self.remember();
                             self.move_pieces(&selected, Some(*gid));
                             ui.close_menu();
                         }
                     }
                     if ui.button("New speaker").clicked() {
+                        self.remember();
                         self.move_pieces(&selected, None);
                         ui.close_menu();
                     }
                 });
-                ui.menu_button("Add to VoiceID ▾", |ui| {
-                    if ui.button("New VoiceID").clicked() {
-                        actions.extend(self.add_to_card(store, None, selected.clone(), None, s));
-                        ui.close_menu();
-                    }
-                    let cards: Vec<(u64, String)> = store.cards.iter().map(|c| (c.id, c.name.clone())).collect();
-                    for (card, name) in cards {
-                        if ui.button(&name).clicked() {
-                            actions.extend(self.add_to_card(store, Some(card), selected.clone(), None, s));
-                            ui.close_menu();
-                        }
-                    }
-                });
+                if ui.button("🗑 Delete").on_hover_text("Delete these pieces. Ctrl+Z brings them back.").clicked() {
+                    self.remember();
+                    self.delete_pieces(&selected);
+                }
                 if ui.button("Play").clicked() {
                     let mut ranges: Vec<(f64, f64)> = self.pieces.iter().filter(|p| selected.contains(&p.id)).map(|p| (p.start, p.end)).collect();
                     ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
                     actions.push(Action::PlayAll(ranges));
                 }
                 if ui.button("Clear").clicked() {
-                    self.map_selected.clear();
+                    self.selected.clear();
                 }
             });
         }
@@ -1811,12 +2380,25 @@ impl SpeakerFinder {
 
 enum MenuChoice {
     Play,
+    Cut(f64),
     Move(Option<u32>),
     Card(Option<u64>),
+    Rename,
     Delete,
 }
 
 const GOOD_HINT: Color32 = Color32::from_rgb(145, 190, 150);
+
+/// [Claude] 1.0.3: a note by the mouse while something is dragged.
+pub fn drag_hint(ui: &egui::Ui, text: &str) {
+    if let Some(pt) = ui.ctx().pointer_interact_pos() {
+        egui::Area::new(egui::Id::new("salin_drag_hint")).order(egui::Order::Tooltip).fixed_pos(pt + Vec2::new(14.0, 8.0)).interactable(false).show(ui.ctx(), |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.label(RichText::new(text).size(11.0).color(theme::accent()));
+            });
+        });
+    }
+}
 
 fn ctx_repaint(ui: &egui::Ui) {
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
@@ -1902,6 +2484,61 @@ mod tests {
         assert!(f.pieces.iter().all(|p| p.group == 1));
     }
 
+    /// [Claude] 1.0.3: cut, delete and Ctrl+Z.
+    #[test]
+    fn cut_delete_and_undo() {
+        let mut f = finder_with_speakers();
+        let s = FindSettings::default();
+        f.selected = vec![1];
+        assert_eq!(f.cut_targets(1.0), vec![1]);
+        assert!(f.cut_targets(0.05).is_empty(), "too close to the edge");
+        assert_eq!(f.cut(1.0, &s), 1);
+        assert_eq!(f.pieces.len(), 4);
+        assert_eq!(f.selected.len(), 2, "both halves are selected");
+        let halves: Vec<(f64, f64)> = f.pieces.iter().filter(|p| f.selected.contains(&p.id)).map(|p| (p.start, p.end)).collect();
+        assert_eq!(halves, vec![(0.0, 1.0), (1.0, 2.0)]);
+        // With nothing selected, the cut goes through every piece under the playhead.
+        f.selected.clear();
+        assert_eq!(f.cut_targets(4.0), vec![2]);
+        f.selected = vec![2];
+        assert_eq!(f.delete_chosen(), 1);
+        assert_eq!(f.pieces.len(), 3);
+        assert_eq!(f.groups.len(), 1, "Speaker B had no pieces left");
+        for expected in [4, 3] {
+            match f.undo.pop() {
+                Some(Undo::Lanes { pieces, groups }) => f.restore_lanes(pieces, groups, &s),
+                _ => panic!("expected a lanes step"),
+            }
+            assert_eq!(f.pieces.len(), expected);
+        }
+        assert_eq!(f.groups.len(), 2);
+    }
+
+    /// [Claude] 1.0.3: giving pieces to a person and pairing a speaker.
+    #[test]
+    fn assign_and_pair() {
+        let mut f = finder_with_speakers();
+        let s = FindSettings::default();
+        let mut store = Store::default();
+        let ana = store.add_card(Some("Ana".to_owned()), None);
+        // All of Speaker B's pieces: the lane itself is paired.
+        let actions = f.assign(&mut store, ana, vec![2], &s);
+        assert_eq!(f.group(2).and_then(|g| g.card), Some(ana));
+        assert!(actions.iter().any(|a| matches!(a, Action::Note(_))), "no voiceprint model: a note says so");
+        // One of Speaker A's two pieces: it moves to Ana's lane.
+        f.assign(&mut store, ana, vec![3], &s);
+        assert_eq!(f.pieces.iter().find(|p| p.id == 3).unwrap().group, 2);
+        assert_eq!(f.pieces.iter().find(|p| p.id == 1).unwrap().group, 1);
+        // Pairing Speaker A with Ana joins it to her lane.
+        f.pair(&mut store, 1, ana, &s);
+        assert_eq!(f.groups.len(), 1);
+        assert!(f.pieces.iter().all(|p| p.group == 2));
+        // A paired speaker's name is the card's: renaming it renames the card.
+        assert!(f.rename_group(&mut store, 2, "Ana Lee"));
+        assert_eq!(store.card(ana).unwrap().name, "Ana Lee");
+        assert!(matches!(f.undo.last(), Some(Undo::CardName { name, .. }) if name == "Ana"));
+    }
+
     /// Runs one frame of a panel off screen with these input events.
     fn frame(ctx: &egui::Context, time: f64, events: Vec<egui::Event>, mut draw: impl FnMut(&mut egui::Ui)) {
         let input = egui::RawInput {
@@ -1943,8 +2580,12 @@ mod tests {
         step(&mut f, &mut store, vec![egui::Event::PointerMoved(at)], &mut got);
         step(&mut f, &mut store, vec![press(at, true, egui::PointerButton::Primary)], &mut got);
         step(&mut f, &mut store, vec![press(at, false, egui::PointerButton::Primary)], &mut got);
-        assert!(got.iter().any(|a| matches!(a, Action::Play(s, e) if *s == 0.0 && *e == 2.0)), "clicking a piece plays it");
-        assert_eq!(f.selected_piece, Some(1));
+        assert!(got.iter().any(|a| matches!(a, Action::Seek(t) if (*t - 1.5).abs() < 0.05)), "clicking a piece moves the playhead there");
+        assert_eq!(f.selected, vec![1], "and selects it");
+        // Double-click plays it.
+        step(&mut f, &mut store, vec![press(at, true, egui::PointerButton::Primary)], &mut got);
+        step(&mut f, &mut store, vec![press(at, false, egui::PointerButton::Primary)], &mut got);
+        assert!(got.iter().any(|a| matches!(a, Action::Play(s, e) if *s == 0.0 && *e == 2.0)), "double-clicking a piece plays it");
         // Drag the start edge of Speaker B's piece (3–5 s, lane 1) to the right.
         let edge = Pos2::new(v.x(3.0), rect.top() + LANE_HEIGHT * 1.5);
         step(&mut f, &mut store, vec![egui::Event::PointerMoved(edge)], &mut got);
@@ -1963,6 +2604,40 @@ mod tests {
         step(&mut f, &mut store, vec![press(b, false, egui::PointerButton::Secondary)], &mut got);
         step(&mut f, &mut store, vec![], &mut got);
         assert_eq!(f.context_piece, Some(3));
+    }
+
+    /// [Claude] 1.0.3: dragging a piece onto another lane moves it there.
+    #[test]
+    fn drag_piece_to_another_lane_headless() {
+        let ctx = egui::Context::default();
+        crate::theme::apply(&ctx);
+        let mut f = finder_with_speakers();
+        f.levels = vec![0.2; 1000];
+        let mut store = Store::default();
+        let s = FindSettings::default();
+        let view = View { left: 0.0, width: 900.0, start: 0.0, len: 10.0 };
+        let mut t = 0.0;
+        let mut step = |f: &mut SpeakerFinder, store: &mut Store, events: Vec<egui::Event>| {
+            t += 0.05;
+            frame(&ctx, t, events, |ui| {
+                let _ = f.lanes(ui, View { width: ui.available_width(), ..view }, 9.5, store, &s);
+            });
+        };
+        step(&mut f, &mut store, vec![]);
+        let rect = f.lanes_rect;
+        let v = View { left: rect.left(), width: rect.width(), start: 0.0, len: 10.0 };
+        // Piece 3 (6–8 s) is on Speaker A's lane (lane 0); drag it down to lane 1.
+        let from = Pos2::new(v.x(7.0), rect.top() + LANE_HEIGHT * 0.5);
+        step(&mut f, &mut store, vec![egui::Event::PointerMoved(from)]);
+        step(&mut f, &mut store, vec![press(from, true, egui::PointerButton::Primary)]);
+        for k in 1..=8 {
+            step(&mut f, &mut store, vec![egui::Event::PointerMoved(from + Vec2::new(0.0, LANE_HEIGHT * k as f32 / 8.0))]);
+        }
+        let to = from + Vec2::new(0.0, LANE_HEIGHT);
+        step(&mut f, &mut store, vec![press(to, false, egui::PointerButton::Primary)]);
+        step(&mut f, &mut store, vec![]);
+        assert_eq!(f.pieces.iter().find(|p| p.id == 3).unwrap().group, 2, "the piece moved to Speaker B");
+        assert!(matches!(f.undo.last(), Some(Undo::Lanes { .. })), "and Ctrl+Z can take it back");
     }
 
     #[test]
@@ -1991,7 +2666,7 @@ mod tests {
             }
         }
         run(&mut f, &mut store, vec![press(*corners.last().unwrap(), false, egui::PointerButton::Primary)]);
-        assert_eq!(f.map_selected.len(), 3, "every dot inside the circle is selected");
+        assert_eq!(f.selected.len(), 3, "every dot inside the circle is selected");
         run(&mut f, &mut store, vec![]);
     }
 

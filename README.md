@@ -1,8 +1,19 @@
-# Salin 1.0.1
+# Salin 1.0.3
 
 A standalone Windows desktop app that listens to PC playback audio (YouTube, videos, anything your PC plays) and shows live English subtitles over your screen, translated locally. With VoiceID, each line can start with the name of the person speaking.
 
 **Full user guide:** [GUIDE.md](GUIDE.md), also built into the app (Guide tab). It covers every feature and grows with each new one.
+
+## 1.0.3: two halves, and VoiceID editing you can find
+
+- **Two halves side by side**, split by a vertical divider you can drag (based on Lalim's four-panel dock, with two panels). Every part of Salin is a tab: **Media** (the VoiceID player, timeline and speaker lanes) on the left; **People**, **Speakers**, **Map**, **Matching**, **Translate**, **Overlay**, **Transcript**, **Settings** and **Guide** on the right. Drag tabs between the halves, right-click to move them, close them into the **+** menu, double-click one to fill the window. The layout is saved; **Settings → Reset layout** puts it back.
+- **Panels scale like a desktop app**: settings flow into side-by-side columns when a half is wide, cards fill the width in a grid with the selected person's details beside them, the voice map grows with its panel, and the Guide has its contents beside the text. The window opens at 1280 × 800 (or as you left it) and is never resized by Salin.
+- **VoiceID editing in the open**: a bar over the lanes shows the selection with **▶ Play**, **✂ Cut** (C, at the playhead), **🗑 Delete** (Delete), **Give to** (or the person's number, 1–9) and **↶ Undo** (Ctrl+Z).
+  - Click a piece to select it (Shift/Ctrl for more); double-click to hear it.
+  - Drag pieces to another lane or onto a person's card; drag a speaker's name onto a card to pair them, or onto another lane to merge.
+  - Double-click (or F2) renames people, speakers and collections in place. Cards have ✎ and 🗑 on hover and a right-click menu.
+  - Collections are chips: drop a card on one to move it there.
+  - Undo covers cuts, deletes, moves, merges, pairings, renames and deleted cards and collections.
 
 ## 1.0.1: VoiceID finds the speakers for you
 

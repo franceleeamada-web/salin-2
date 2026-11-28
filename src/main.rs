@@ -5,6 +5,7 @@ mod app;
 mod audio;
 mod controls;
 mod diarize;
+mod dock;
 mod dsp;
 mod engine;
 mod events;
@@ -82,8 +83,9 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-const DEFAULT_WINDOW: [f32; 2] = [400.0, 640.0];
-const MIN_WINDOW: [f32; 2] = [340.0, 420.0];
+// [Claude] 1.0.3: two halves side by side need a desktop-sized window.
+const DEFAULT_WINDOW: [f32; 2] = [1280.0, 800.0];
+const MIN_WINDOW: [f32; 2] = [760.0, 480.0];
 
 /// The saved window size, or the default when there is none or it is not a
 /// sensible size (a hand-edited or damaged file).
@@ -151,6 +153,7 @@ mod tests {
         assert_eq!(window_size(Some([1300.0, 900.0])), [1300.0, 900.0]);
         assert_eq!(window_size(None), DEFAULT_WINDOW);
         assert_eq!(window_size(Some([100.0, 900.0])), DEFAULT_WINDOW);
+        assert_eq!(window_size(Some([400.0, 640.0])), DEFAULT_WINDOW, "the old one-column size is too small for two halves");
         assert_eq!(window_size(Some([f32::NAN, 900.0])), DEFAULT_WINDOW);
     }
 

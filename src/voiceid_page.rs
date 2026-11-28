@@ -6,7 +6,7 @@
 
 use crate::controls;
 use crate::engine::PhraseSplitter;
-use crate::speakers::{self, SpeakerFinder};
+use crate::speakers::{self, CardDrag, PieceDrag, Rename, SpeakerDrag, SpeakerFinder, Undo};
 use crate::theme;
 use crate::video_player::{self, VideoPlayer};
 use crate::voiceid::{self, Card, FindSettings, LabelStyle, MatchSettings, Matcher, Quality, Store, WhenUnsure};
@@ -24,10 +24,6 @@ use std::time::Duration;
 const PEAK_SAMPLES: usize = SAMPLE_RATE / 100;
 const SELECTED: Color32 = Color32::from_rgb(0, 210, 245);
 const WARN: Color32 = Color32::from_rgb(225, 170, 102);
-/// [Claude] 1.0.2: page widths where the side panel moves beside the player
-/// (at or above WIDE_ENTER) and back under it (below WIDE_EXIT).
-const WIDE_ENTER: f32 = 900.0;
-const WIDE_EXIT: f32 = 860.0;
 /// [Claude] 1.0.2: below this width the volume goes under the file name.
 const TIGHT_TRANSPORT: f32 = 520.0;
 const BAD: Color32 = Color32::from_rgb(225, 112, 102);
@@ -64,15 +60,19 @@ enum Job {
     TestDone(Result<Vec<TestLine>, String>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Side {
-    People,
-    Matching,
-    /// [Claude] 1.0.1: voice isolation, Find speakers and the speakers found.
-    Speakers,
-    /// [Claude] 1.0.1: the voice map.
-    Map,
+/// [Claude] 1.0.3: which of the page's tabs are showing, for the keys.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Keys {
+    /// Media is showing: the player keys, C (cut) and the lane keys work.
+    pub media: bool,
+    /// People is showing: Delete and F2 also work on the selected card.
+    pub people: bool,
 }
+
+/// [Claude] 1.0.3: the smallest a card gets in the People grid.
+const CARD_MIN_WIDTH: f32 = 190.0;
+/// [Claude] 1.0.3: the width of the selected person's details beside the grid.
+const DETAILS_WIDTH: f32 = 340.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Drag {
@@ -86,10 +86,6 @@ enum Drag {
 pub struct VoiceIdPage {
     pub player: VideoPlayer,
     app_dir: PathBuf,
-    /// [Claude] 1.0.2: side panel beside the player (wide window) or the
-    /// tools stacked under it (narrow window). Changes only when the user
-    /// resizes the window, with a gap so it doesn't flicker at one width.
-    wide: bool,
     model_path: PathBuf,
     model: Arc<Mutex<Option<VoiceprintModel>>>,
     jobs_tx: Sender<Job>,
@@ -112,12 +108,13 @@ pub struct VoiceIdPage {
     assign_to: Option<u64>,
     /// Cards shown: None all, Some(None) without a collection, Some(Some(id)).
     filter: Option<Option<u64>>,
-    side: Side,
+    /// [Claude] 1.0.3: Find speakers was pressed: the app shows the Speakers tab.
+    pub show_speakers: bool,
+    /// [Claude] 1.0.3: a new card was made: the app shows the People tab.
+    pub show_people: bool,
     focus_name: bool,
     /// A card just made from a part; its first clip is still being made.
     new_card: Option<u64>,
-    confirm_delete: Option<u64>,
-    confirm_delete_collection: Option<u64>,
     volume: f32,
     muted: bool,
     pub message: Option<(String, Color32)>,
@@ -135,7 +132,6 @@ impl VoiceIdPage {
         Self {
             player: VideoPlayer::default(),
             app_dir,
-            wide: true,
             model_path,
             model,
             finder,
@@ -158,11 +154,10 @@ impl VoiceIdPage {
             selected_card: None,
             assign_to: None,
             filter: None,
-            side: Side::People,
+            show_speakers: false,
+            show_people: false,
             focus_name: false,
             new_card: None,
-            confirm_delete: None,
-            confirm_delete_collection: None,
             volume: 100.0,
             muted: false,
             message: None,
@@ -217,7 +212,7 @@ impl VoiceIdPage {
                                 self.added.push(AddedClip { start, end, card });
                                 let prints = format!("{pieces} voiceprint{}", if pieces == 1 { "" } else { "s" });
                                 if self.new_card.take() == Some(card) {
-                                    self.note(format!("Made a new VoiceID from {speech:.1} s of speech ({prints}). Type the person's name in the side panel."));
+                                    self.note(format!("Made a new VoiceID from {speech:.1} s of speech ({prints}). Type the person's name in the People tab."));
                                 } else {
                                     let name = store.card(card).map(|c| c.name.clone()).unwrap_or_default();
                                     self.note(format!("Added {speech:.1} s of speech to {name} ({prints})."));
@@ -385,10 +380,60 @@ impl VoiceIdPage {
     }
 
     /// Space, arrows, I/O and Escape while no text box has the keyboard.
-    fn shortcuts(&mut self, ctx: &egui::Context) {
-        if !self.player.is_active() || ctx.memory(|m| m.focused().is_some()) {
-            return;
+    /// [Claude] 1.0.3: the keys. Player keys need the Media tab; the editing
+    /// keys work while Media or People shows:
+    /// Ctrl+Z undo · Delete · C cut at the playhead · 1–9 give to that person ·
+    /// F2 rename · Esc clear the marks and the selection.
+    fn shortcuts(&mut self, ctx: &egui::Context, store: &mut Store, settings: &MatchSettings, keys: Keys) -> bool {
+        if !(keys.media || keys.people) || ctx.memory(|m| m.focused().is_some()) {
+            return false;
         }
+        let mut changed = false;
+        const NUMBERS: [Key; 9] = [Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+        let (undo, delete, cut, f2, number) = ctx.input(|i| {
+            let plain = !i.modifiers.command && !i.modifiers.alt;
+            (
+                i.modifiers.command && i.key_pressed(Key::Z),
+                i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace),
+                plain && i.key_pressed(Key::C),
+                i.key_pressed(Key::F2),
+                if plain { NUMBERS.iter().position(|k| i.key_pressed(*k)).map(|n| n + 1) } else { None },
+            )
+        });
+        if undo {
+            changed |= self.undo(store, &settings.find);
+        }
+        if delete {
+            let removed = self.finder.delete_chosen();
+            if removed > 0 {
+                self.note(format!("Deleted {removed} piece{}. Ctrl+Z brings them back.", if removed == 1 { "" } else { "s" }));
+            } else if keys.people {
+                if let Some(id) = self.selected_card {
+                    changed |= self.delete_card(store, id);
+                }
+            }
+        }
+        if cut && keys.media {
+            let now = self.player.playback_info().0;
+            match self.finder.cut(now, &settings.find) {
+                0 => self.note("Put the playhead inside a piece to cut it there (C)."),
+                n => self.note(format!("Cut {n} piece{} at {}. Ctrl+Z puts {} back.", if n == 1 { "" } else { "s" }, clock_fine(now), if n == 1 { "it" } else { "them" })),
+            }
+        }
+        if f2 {
+            self.start_rename(store);
+        }
+        if let Some(n) = number {
+            changed |= self.give_number(ctx, store, settings, n);
+        }
+        if keys.media && self.player.is_active() {
+            self.player_keys(ctx);
+        }
+        changed
+    }
+
+    /// Space, ← →, Shift+← →, I, O, P and Esc in the Media tab.
+    fn player_keys(&mut self, ctx: &egui::Context) {
         let (space, left, right, shift, key_i, key_o, escape, key_p) = ctx.input(|i| {
             (
                 i.key_pressed(Key::Space),
@@ -421,9 +466,128 @@ impl VoiceIdPage {
         if escape {
             self.in_mark = None;
             self.out_mark = None;
+            self.finder.selected.clear();
+            self.finder.selected_group = None;
         }
         if key_p {
             self.play_selection();
+        }
+    }
+
+    /// [Claude] 1.0.3: F2: rename the selected speaker, or else the selected card.
+    fn start_rename(&mut self, store: &Store) {
+        if let Some(g) = self.finder.selected_group {
+            let name = self.finder.group_look(g, store).0;
+            self.finder.renaming = Some((Rename::Speaker(g), name));
+        } else if let Some(card) = self.selected_card.and_then(|id| store.card(id)) {
+            self.finder.renaming = Some((Rename::Card(card.id), card.name.clone()));
+        }
+    }
+
+    /// [Claude] 1.0.3: number n (1–9): give the selected pieces or speaker to
+    /// person n (a new person when there are fewer). With nothing selected but
+    /// a marked part, the part is added to that person's card.
+    fn give_number(&mut self, ctx: &egui::Context, store: &mut Store, settings: &MatchSettings, n: usize) -> bool {
+        let chosen = !self.finder.chosen().is_empty();
+        let marked = self.selection().is_some();
+        if !chosen && !marked {
+            self.note(format!("Select pieces or a speaker (or mark a part), then press {n} to give them to person {n}."));
+            return false;
+        }
+        let mut changed = false;
+        let card = match store.cards.get(n - 1) {
+            Some(card) => card.id,
+            None => {
+                let id = store.add_card(None, self.filter.flatten());
+                self.selected_card = Some(id);
+                changed = true;
+                id
+            }
+        };
+        if chosen {
+            let actions = self.finder.give(store, card, &settings.find);
+            changed |= self.act(actions, store, ctx, &settings.find);
+        } else {
+            self.add_selection_to(card, &settings.find);
+        }
+        changed
+    }
+
+    /// [Claude] 1.0.3: deletes a card now; Ctrl+Z brings it back.
+    fn delete_card(&mut self, store: &mut Store, id: u64) -> bool {
+        let Some(index) = store.cards.iter().position(|c| c.id == id) else { return false };
+        let card = store.cards.remove(index);
+        let name = card.name.clone();
+        self.finder.remember_step(Undo::Card { index, card });
+        self.added.retain(|c| c.card != id);
+        if self.selected_card == Some(id) {
+            self.selected_card = None;
+        }
+        if self.assign_to == Some(id) {
+            self.assign_to = None;
+        }
+        self.note(format!("Deleted {name}. Ctrl+Z brings it back."));
+        true
+    }
+
+    /// [Claude] 1.0.3: deletes a collection now (its cards stay); Ctrl+Z brings it back.
+    fn delete_collection(&mut self, store: &mut Store, id: u64) -> bool {
+        let Some(index) = store.collections.iter().position(|c| c.id == id) else { return false };
+        let collection = store.collections[index].clone();
+        let members: Vec<u64> = store.cards.iter().filter(|c| c.collection == Some(id)).map(|c| c.id).collect();
+        store.remove_collection(id);
+        if self.filter == Some(Some(id)) {
+            self.filter = None;
+        }
+        self.note(format!("Deleted the collection {}. Its people stay. Ctrl+Z brings it back.", collection.name));
+        self.finder.remember_step(Undo::Collection { index, collection, members });
+        true
+    }
+
+    /// [Claude] 1.0.3: Ctrl+Z. Returns true when the cards changed.
+    fn undo(&mut self, store: &mut Store, find: &FindSettings) -> bool {
+        match self.finder.undo.pop() {
+            None => {
+                self.note("Nothing to undo.");
+                false
+            }
+            Some(Undo::Lanes { pieces, groups }) => {
+                self.finder.restore_lanes(pieces, groups, find);
+                self.note("Undone.");
+                false
+            }
+            Some(Undo::Card { index, card }) => {
+                let name = card.name.clone();
+                let id = card.id;
+                store.cards.insert(index.min(store.cards.len()), card);
+                self.selected_card = Some(id);
+                self.note(format!("{name} is back."));
+                true
+            }
+            Some(Undo::CardName { id, name }) => {
+                if let Some(card) = store.card_mut(id) {
+                    card.name = name;
+                }
+                self.note("Undone.");
+                true
+            }
+            Some(Undo::Collection { index, collection, members }) => {
+                let id = collection.id;
+                let name = collection.name.clone();
+                store.collections.insert(index.min(store.collections.len()), collection);
+                for card in store.cards.iter_mut().filter(|c| members.contains(&c.id)) {
+                    card.collection = Some(id);
+                }
+                self.note(format!("The collection {name} is back."));
+                true
+            }
+            Some(Undo::CollectionName { id, name }) => {
+                if let Some(c) = store.collections.iter_mut().find(|c| c.id == id) {
+                    c.name = name;
+                }
+                self.note("Undone.");
+                true
+            }
         }
     }
 
@@ -464,7 +628,7 @@ impl VoiceIdPage {
 
     /// [Claude] 1.0.1: carries out what the speaker finder asked for.
     /// Returns true when the cards changed.
-    fn act(&mut self, actions: Vec<speakers::Action>, store: &mut Store, ctx: &egui::Context) -> bool {
+    fn act(&mut self, actions: Vec<speakers::Action>, store: &mut Store, ctx: &egui::Context, find: &FindSettings) -> bool {
         use speakers::Action;
         let mut changed = false;
         for action in actions {
@@ -512,6 +676,7 @@ impl VoiceIdPage {
                     }
                 }
                 Action::Changed => changed = true,
+                Action::Undo => changed |= self.undo(store, find),
                 Action::Note(text) => self.note(text),
                 Action::Problem(text) => self.problem(text),
             }
@@ -525,13 +690,14 @@ impl VoiceIdPage {
         self.finder.delete_preview();
     }
 
-    /// Draws the page. Returns true when the cards changed (save them).
-    pub fn show(&mut self, ui: &mut egui::Ui, store: &mut Store, settings: &mut MatchSettings, model_ready: bool, download: &mut dyn FnMut(&mut egui::Ui)) -> bool {
+    /// [Claude] 1.0.3: the page's work every frame, whichever of its tabs are
+    /// showing: finished jobs, the speaker finder, the play queue and the keys.
+    /// Returns true when the cards changed (save them).
+    pub fn tick(&mut self, ctx: &egui::Context, store: &mut Store, settings: &mut MatchSettings, keys: Keys) -> bool {
         let mut changed = self.poll_jobs(store, settings);
-        let ctx = ui.ctx().clone();
         let finder_actions = self.finder.poll(store, &settings.find);
-        changed |= self.act(finder_actions, store, &ctx);
-        self.shortcuts(&ctx);
+        changed |= self.act(finder_actions, store, ctx, &settings.find);
+        changed |= self.shortcuts(ctx, store, settings, keys);
         for (text, kind) in self.player.take_console_notes() {
             if kind >= 2 {
                 self.problem(text);
@@ -555,87 +721,46 @@ impl VoiceIdPage {
         if self.decoding.is_some() || self.testing.is_some() || self.clip_busy || self.finder.is_busy() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
+        changed
+    }
 
-        let width = ui.available_width();
-        self.wide = if self.wide { width >= WIDE_EXIT } else { width >= WIDE_ENTER };
-
-        if self.wide {
-            egui::SidePanel::right("salin_voiceid_side")
-                .resizable(true)
-                .default_width(330.0)
-                .width_range(280.0..=480.0)
-                .frame(egui::Frame::none().fill(theme::panel_fill()).inner_margin(egui::Margin { left: 8.0, right: 2.0, top: 0.0, bottom: 0.0 }))
-                .show_inside(ui, |ui| {
-                    self.side_tabs(ui);
-                    egui::ScrollArea::vertical().id_salt("salin_voiceid_side_scroll").auto_shrink([false, false]).show(ui, |ui| {
-                        ui.set_max_width(ui.available_width() - 6.0);
-                        changed |= self.side_body(ui, store, settings, model_ready, download, &ctx);
-                    });
-                });
-            egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::panel_fill())).show_inside(ui, |ui| {
-                let width = ui.available_width();
-                let test_height = if self.test_lines.is_empty() && self.testing.is_none() { 0.0 } else { 150.0 };
-                let lanes_height = self.finder.lanes_height();
-                let video_height = (ui.available_height() - 250.0 - test_height - lanes_height).min(width * 9.0 / 16.0).max(120.0);
-                self.video(ui, store, settings, Vec2::new(width, video_height));
+    /// [Claude] 1.0.3: the Media tab: the video fills the top of the panel;
+    /// the controls, timeline, speaker lanes and Test scroll under it.
+    pub fn media_tab(&mut self, ui: &mut egui::Ui, store: &mut Store, settings: &MatchSettings, model_ready: bool) -> bool {
+        let mut changed = false;
+        let inner = ui.max_rect().shrink2(Vec2::new(8.0, 6.0));
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
+            let width = ui.available_width();
+            let test_height = if self.test_lines.is_empty() && self.testing.is_none() { 0.0 } else { 150.0 };
+            let toolbar = if self.finder.groups.is_empty() { 0.0 } else { 30.0 };
+            let below = 240.0 + test_height + self.finder.lanes_height() + toolbar;
+            let video_height = (ui.available_height() - below).min(width * 9.0 / 16.0).max((ui.available_height() * 0.35).min(120.0));
+            self.video(ui, store, settings, Vec2::new(width, video_height));
+            egui::ScrollArea::vertical().id_salt("salin_media_scroll").auto_shrink([false, false]).drag_to_scroll(false).show(ui, |ui| {
+                ui.set_max_width(width);
                 changed |= self.player_area(ui, store, settings, model_ready);
             });
-        } else {
-            // [Claude] 1.0.2 narrow window: the video stays at the top and
-            // everything else (controls, timeline, lanes, then the side tools)
-            // scrolls under it, the full width of the window.
-            egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::panel_fill())).show_inside(ui, |ui| {
-                let width = ui.available_width();
-                let video_height = (width * 9.0 / 16.0).min(ui.available_height() * 0.4).max(90.0);
-                self.video(ui, store, settings, Vec2::new(width, video_height));
-                egui::ScrollArea::vertical().id_salt("salin_voiceid_narrow_scroll").auto_shrink([false, false]).drag_to_scroll(false).show(ui, |ui| {
-                    ui.set_max_width(ui.available_width() - 6.0);
-                    changed |= self.player_area(ui, store, settings, model_ready);
-                    controls::section_divider(ui);
-                    self.side_tabs(ui);
-                    changed |= self.side_body(ui, store, settings, model_ready, download, &ctx);
-                });
-            });
-        }
-        changed
-    }
-
-    /// [Claude] 1.0.2: the People / Speakers / Map / Matching switch.
-    fn side_tabs(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            for (side, name) in [(Side::People, "People"), (Side::Speakers, "Speakers"), (Side::Map, "Map"), (Side::Matching, "Matching")] {
-                if ui.selectable_label(self.side == side, name).clicked() {
-                    self.side = side;
-                }
-            }
         });
-        ui.separator();
+        changed
     }
 
-    /// [Claude] 1.0.2: the chosen side tool, beside or under the player.
-    fn side_body(&mut self, ui: &mut egui::Ui, store: &mut Store, settings: &mut MatchSettings, model_ready: bool, download: &mut dyn FnMut(&mut egui::Ui), ctx: &egui::Context) -> bool {
-        let mut changed = false;
-        if !model_ready {
-            download(ui);
-        }
-        if store.model_mismatch() {
-            ui.label(RichText::new("These voiceprints were made with a different voiceprint model and can't be used. Add new clips to each card.").size(11.0).color(WARN));
-            controls::section_divider(ui);
-        }
-        match self.side {
-            Side::People => changed |= self.people(ui, store, model_ready),
-            Side::Matching => matching_settings(ui, store, settings, self.finder.isolation_ready()),
-            Side::Speakers => {
-                let actions = self.finder.side(ui, store, &mut settings.find, model_ready);
-                changed |= self.act(actions, store, ctx);
-            }
-            Side::Map => {
-                let actions = self.finder.map(ui, store, &settings.find);
-                changed |= self.act(actions, store, ctx);
-            }
-        }
-        changed
+    /// [Claude] 1.0.3: the Speakers tab.
+    pub fn speakers_tab(&mut self, ui: &mut egui::Ui, store: &mut Store, settings: &mut MatchSettings, model_ready: bool) -> bool {
+        let ctx = ui.ctx().clone();
+        let actions = self.finder.side(ui, store, &mut settings.find, model_ready);
+        self.act(actions, store, &ctx, &settings.find)
+    }
+
+    /// [Claude] 1.0.3: the Map tab.
+    pub fn map_tab(&mut self, ui: &mut egui::Ui, store: &mut Store, settings: &MatchSettings) -> bool {
+        let ctx = ui.ctx().clone();
+        let actions = self.finder.map(ui, store, &settings.find);
+        self.act(actions, store, &ctx, &settings.find)
+    }
+
+    /// [Claude] 1.0.3: the Matching tab.
+    pub fn matching_tab(&self, ui: &mut egui::Ui, store: &Store, settings: &mut MatchSettings) {
+        matching_settings(ui, store, settings, self.finder.isolation_ready());
     }
 
     /// The video with its badges and the "Reading the sound" card.
@@ -670,11 +795,14 @@ impl VoiceIdPage {
         self.timeline(ui, store, settings);
         if lanes_height > 0.0 && self.media.is_some() {
             ui.add_space(2.0);
-            let view = speakers::View { left: ui.min_rect().left(), width: ui.available_width(), start: self.view_start, len: self.view_len };
             let now = self.player.playback_info().0;
             let ctx = ui.ctx().clone();
+            // [Claude] 1.0.3: what is selected and what can be done with it.
+            let actions = self.finder.toolbar(ui, now, store, &settings.find);
+            changed |= self.act(actions, store, &ctx, &settings.find);
+            let view = speakers::View { left: ui.min_rect().left(), width: ui.available_width(), start: self.view_start, len: self.view_len };
             let actions = self.finder.lanes(ui, view, now, store, &settings.find);
-            changed |= self.act(actions, store, &ctx);
+            changed |= self.act(actions, store, &ctx, &settings.find);
         }
         ui.add_space(4.0);
         changed |= self.selection_row(ui, store, model_ready, settings);
@@ -981,18 +1109,18 @@ impl VoiceIdPage {
                 if ui.add_enabled(can_test, egui::Button::new("Test")).on_hover_text(hint).on_disabled_hover_text(hint).clicked() {
                     self.start_test(&settings.find);
                 }
-                // [Claude] 1.0.1: Find speakers (its settings are on the Speakers side).
+                // [Claude] 1.0.1: Find speakers (its settings are on the Speakers tab).
                 let can_find = active && model_ready;
-                let find_hint = if !model_ready { "Download the voiceprint model first" } else { "Find who speaks when in the whole file, with start and end marks (settings: Speakers side panel)" };
+                let find_hint = if !model_ready { "Download the voiceprint model first" } else { "Find who speaks when in the whole file, with start and end marks (settings: Speakers tab)" };
                 if ui.add_enabled(can_find, egui::Button::new("Find speakers")).on_hover_text(find_hint).on_disabled_hover_text(find_hint).clicked() {
-                    self.side = Side::Speakers;
+                    self.show_speakers = true;
                     let actions = self.finder.start_find(&settings.find);
                     let ctx = ui.ctx().clone();
-                    changed |= self.act(actions, store, &ctx);
+                    changed |= self.act(actions, store, &ctx, &settings.find);
                 }
             });
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             let ready = active && model_ready && self.selection().is_some() && !self.clip_busy;
             let choices: Vec<(Option<u64>, String)> = std::iter::once((None, "Choose a VoiceID…".to_owned()))
@@ -1024,12 +1152,12 @@ impl VoiceIdPage {
                 }
             }
             ui.separator();
-            if ui.add_enabled(ready, egui::Button::new("New VoiceID from part")).on_hover_text("Make a new VoiceID card from the marked part, then name it").clicked() {
+            if ui.add_enabled(ready, egui::Button::new("New person from part")).on_hover_text("Make a new person (VoiceID card) from the marked part, then name them").clicked() {
                 let collection = self.filter.flatten();
                 let id = store.add_card(None, collection);
                 self.selected_card = Some(id);
                 self.assign_to = Some(id);
-                self.side = Side::People;
+                self.show_people = true;
                 self.focus_name = true;
                 self.new_card = Some(id);
                 self.add_selection_to(id, &settings.find);
@@ -1039,13 +1167,13 @@ impl VoiceIdPage {
             }
         });
         if !model_ready && active {
-            ui.label(RichText::new("Download the voiceprint model (People side panel) to add clips.").size(10.0).color(WARN));
+            ui.label(RichText::new("Download the voiceprint model (People tab) to add clips.").size(10.0).color(WARN));
         }
         changed
     }
 
     fn test_panel(&mut self, ui: &mut egui::Ui, store: &Store, settings: &MatchSettings) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             controls::section_title(ui, "Test");
             if let Some(progress) = self.testing {
                 ui.add(egui::ProgressBar::new(progress).desired_width(160.0).show_percentage());
@@ -1056,7 +1184,7 @@ impl VoiceIdPage {
         let matcher = Matcher::new(store, settings);
         let now = self.player.playback_info().0;
         let mut play: Option<(f64, f64)> = None;
-        egui::ScrollArea::vertical().id_salt("salin_voiceid_test").auto_shrink([false, false]).max_height(if self.wide { ui.available_height() } else { 220.0 }).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("salin_voiceid_test").auto_shrink([false, false]).max_height(220.0).show(ui, |ui| {
             for line in &self.test_lines {
                 let current = now >= line.start && now < line.end;
                 let (text, color) = match line.print.as_ref().map(|p| matcher.compare(p)) {
@@ -1093,110 +1221,329 @@ impl VoiceIdPage {
         }
     }
 
-    fn people(&mut self, ui: &mut egui::Ui, store: &mut Store, model_ready: bool) -> bool {
+    /// [Claude] 1.0.3: the People tab. Collections as chips (drop a card on one
+    /// to move it there), the cards in a grid that fills the panel, and the
+    /// selected person's details beside the grid when there is room, else
+    /// under it. Every card shows its number: press it to give the selected
+    /// pieces to that person. Double-click a name (or F2) to rename it; drag
+    /// pieces or a speaker from the lanes onto a card to give them.
+    pub fn people_tab(&mut self, ui: &mut egui::Ui, store: &mut Store, settings: &MatchSettings, model_ready: bool) -> bool {
         let mut changed = false;
-        controls::section_title(ui, "Collections");
-        let mut filters: Vec<(Option<Option<u64>>, String)> = vec![(None, "All VoiceIDs".to_owned())];
-        filters.extend(store.collections.iter().map(|c| (Some(Some(c.id)), c.name.clone())));
-        filters.push((Some(None), "Not in a collection".to_owned()));
-        if self.filter.flatten().is_some_and(|id| store.collections.iter().all(|c| c.id != id)) {
-            self.filter = None;
+        let ctx = ui.ctx().clone();
+        if store.model_mismatch() {
+            ui.label(RichText::new("These voiceprints were made with a different voiceprint model and can't be used. Add new clips to each card.").size(11.0).color(WARN));
+            controls::section_divider(ui);
         }
-        controls::dropdown_row(ui, "salin_voiceid_filter", "Show", "Which cards are listed below. New cards go into the collection shown.", &mut self.filter, &filters);
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            if ui.button("New collection").on_hover_text("A group of people, for example one idol group. Live naming can use one collection at a time.").clicked() {
-                let id = store.add_collection(None);
-                self.filter = Some(Some(id));
-                changed = true;
-            }
-            if let Some(Some(id)) = self.filter {
-                if self.confirm_delete_collection == Some(id) {
-                    if ui.button(RichText::new("Delete it").color(BAD)).on_hover_text("Its cards stay, with no collection").clicked() {
-                        store.remove_collection(id);
-                        self.filter = None;
-                        self.confirm_delete_collection = None;
-                        changed = true;
-                    }
-                    if ui.button("Keep").clicked() {
-                        self.confirm_delete_collection = None;
-                    }
-                } else if ui.button("Delete collection").clicked() {
-                    self.confirm_delete_collection = Some(id);
-                }
-            }
-        });
-        if let Some(Some(id)) = self.filter {
-            if let Some(collection) = store.collections.iter_mut().find(|c| c.id == id) {
-                ui.horizontal(|ui| {
-                    ui.label("Name");
-                    if ui.add(egui::TextEdit::singleline(&mut collection.name).desired_width(f32::INFINITY)).changed() {
-                        changed = true;
-                    }
-                });
-            }
-        }
-        controls::section_divider(ui);
-        ui.horizontal(|ui| {
-            controls::section_title(ui, "VoiceIDs");
+            controls::section_title(ui, "People");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("New VoiceID").on_hover_text("An empty card; add clips to it from the timeline").clicked() {
+                if ui.button("New collection").on_hover_text("A group of people, for example one idol group. Live naming can use one collection at a time.").clicked() {
+                    let id = store.add_collection(None);
+                    self.filter = Some(Some(id));
+                    let name = store.collections.iter().find(|c| c.id == id).map(|c| c.name.clone()).unwrap_or_default();
+                    self.finder.renaming = Some((Rename::Collection(id), name));
+                    changed = true;
+                }
+                if ui.button("New person").on_hover_text("An empty card. Give it pieces from the lanes (drag them here, or select them and press its number), or add a marked part.").clicked() {
                     let id = store.add_card(None, self.filter.flatten());
                     self.selected_card = Some(id);
                     self.assign_to = Some(id);
-                    self.focus_name = true;
+                    let name = store.card(id).map(|c| c.name.clone()).unwrap_or_default();
+                    self.finder.renaming = Some((Rename::Card(id), name));
                     changed = true;
                 }
             });
         });
-        let shown: Vec<u64> = store
-            .cards
-            .iter()
-            .filter(|card| match self.filter {
-                None => true,
-                Some(collection) => card.collection == collection,
-            })
-            .map(|card| card.id)
-            .collect();
-        if shown.is_empty() {
-            ui.label(RichText::new(if store.cards.is_empty() {
-                "No VoiceIDs yet. Open a video, mark a part where one person talks, then press \"New VoiceID from part\"."
-            } else {
-                "No VoiceIDs in this collection."
-            }).size(11.0).color(theme::muted()));
+        changed |= self.collection_chips(ui, store);
+        if let Some((text, color)) = self.message.clone() {
+            ui.label(RichText::new(text).size(10.0).color(color));
         }
         // [Claude] 1.0.1: cards that sound very alike.
         for (a, b, score) in voiceid::similar_cards(store).into_iter().take(3) {
             let (Some(a), Some(b)) = (store.card(a), store.card(b)) else { continue };
             ui.label(RichText::new(format!("⚠ {} and {} sound very alike ({:.0}%). Add clips from other videos to both, and raise Lead (Matching).", a.name, b.name, score * 100.0)).size(10.0).color(WARN));
         }
-        let columns = 2;
+        controls::section_divider(ui);
+        if self.selected_card.is_some_and(|id| store.card(id).is_none()) {
+            self.selected_card = None;
+        }
+        let width = ui.available_width();
+        let beside = self.selected_card.is_some() && width >= CARD_MIN_WIDTH * 2.0 + DETAILS_WIDTH + 2.0 * controls::COLUMN_GAP;
+        if beside {
+            let grid_width = width - DETAILS_WIDTH - controls::COLUMN_GAP;
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = controls::COLUMN_GAP;
+                ui.allocate_ui_with_layout(Vec2::new(grid_width, 0.0), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(grid_width);
+                    changed |= self.card_grid(ui, store, settings, &ctx);
+                });
+                ui.allocate_ui_with_layout(Vec2::new(DETAILS_WIDTH, 0.0), Layout::top_down(Align::Min), |ui| {
+                    ui.set_width(DETAILS_WIDTH);
+                    if let Some(id) = self.selected_card {
+                        changed |= self.card_details(ui, store, id, model_ready);
+                    }
+                });
+            });
+        } else {
+            changed |= self.card_grid(ui, store, settings, &ctx);
+            if let Some(id) = self.selected_card {
+                controls::section_divider(ui);
+                changed |= self.card_details(ui, store, id, model_ready);
+            }
+        }
+        changed
+    }
+
+    /// The collection chips: All, each collection, Not in a collection.
+    fn collection_chips(&mut self, ui: &mut egui::Ui, store: &mut Store) -> bool {
+        let mut changed = false;
+        if self.filter.flatten().is_some_and(|id| store.collections.iter().all(|c| c.id != id)) {
+            self.filter = None;
+        }
+        let card_drag = egui::DragAndDrop::payload::<CardDrag>(ui.ctx()).map(|d| d.0);
+        let released = ui.input(|i| i.pointer.any_released());
+        let pointer = ui.ctx().pointer_hover_pos();
+        let mut chips: Vec<(Option<Option<u64>>, String)> = vec![(None, "All".to_owned())];
+        chips.extend(store.collections.iter().map(|c| (Some(Some(c.id)), c.name.clone())));
+        chips.push((Some(None), "Not in a collection".to_owned()));
+        let mut delete = None;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            for (filter, name) in chips {
+                let collection = filter.flatten();
+                let renaming = matches!((&self.finder.renaming, collection), (Some((Rename::Collection(r), _)), Some(c)) if *r == c);
+                if renaming {
+                    if let (Some((_, text)), Some(id)) = (&mut self.finder.renaming, collection) {
+                        let mut text_now = text.clone();
+                        let done = controls::rename_box(ui, None, &mut text_now);
+                        *text = text_now.clone();
+                        if let Some(keep) = done {
+                            self.finder.renaming = None;
+                            let name = text_now.trim().to_owned();
+                            if keep && !name.is_empty() {
+                                if let Some(c) = store.collections.iter_mut().find(|c| c.id == id) {
+                                    if c.name != name {
+                                        let old = std::mem::replace(&mut c.name, name);
+                                        self.finder.remember_step(Undo::CollectionName { id, name: old });
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let count = store.cards.iter().filter(|c| filter.is_none_or(|f| c.collection == f)).count();
+                let chip = ui.add(egui::Button::new(RichText::new(format!("{name}  {count}")).size(11.0)).selected(self.filter == filter));
+                // A card dropped on a chip moves into that collection.
+                if let Some(card) = card_drag.filter(|_| filter.is_some()) {
+                    if pointer.is_some_and(|p| chip.rect.contains(p)) {
+                        ui.painter().rect_stroke(chip.rect.expand(1.0), 0.0, Stroke::new(1.5_f32, theme::accent()));
+                        if released {
+                            if let Some(c) = store.card_mut(card) {
+                                c.collection = collection;
+                                changed = true;
+                            }
+                            egui::DragAndDrop::clear_payload(ui.ctx());
+                        }
+                    }
+                }
+                if chip.double_clicked() {
+                    if let Some(id) = collection {
+                        self.finder.renaming = Some((Rename::Collection(id), name.clone()));
+                    }
+                } else if chip.clicked() {
+                    self.filter = filter;
+                }
+                let chip = chip.on_hover_text(match collection {
+                    Some(_) => "Click: show this collection · Double-click: rename · Drop a card here to move it in · Right-click: more",
+                    None => "Click: show these cards · Drop a card here to move it",
+                });
+                if let Some(id) = collection {
+                    chip.context_menu(|ui| {
+                        if ui.button("✎ Rename").clicked() {
+                            self.finder.renaming = Some((Rename::Collection(id), name.clone()));
+                            ui.close_menu();
+                        }
+                        if ui.button("🗑 Delete collection").on_hover_text("Its people stay, with no collection. Ctrl+Z brings it back.").clicked() {
+                            delete = Some(id);
+                            ui.close_menu();
+                        }
+                    });
+                }
+            }
+        });
+        if let Some(id) = delete {
+            changed |= self.delete_collection(store, id);
+        }
+        changed
+    }
+
+    /// The cards, as many across as fit.
+    fn card_grid(&mut self, ui: &mut egui::Ui, store: &mut Store, settings: &MatchSettings, ctx: &egui::Context) -> bool {
+        let mut changed = false;
+        let shown: Vec<u64> = store.cards.iter().filter(|card| self.filter.is_none_or(|f| card.collection == f)).map(|card| card.id).collect();
+        if shown.is_empty() {
+            ui.label(RichText::new(if store.cards.is_empty() {
+                "No people yet. Find speakers in a video, then drag a speaker onto New person, or select pieces and press 1. You can also mark a part and press New person from part."
+            } else {
+                "No people in this collection. Drag a card onto its chip to move it here."
+            }).size(11.0).color(theme::muted()));
+        }
         let gap = 6.0;
-        let card_width = ((ui.available_width() - gap) / columns as f32).floor();
+        let columns = (((ui.available_width() + gap) / (CARD_MIN_WIDTH + gap)).floor() as usize).max(1);
+        let card_width = ((ui.available_width() - gap * (columns - 1) as f32) / columns as f32).floor();
+        let piece_drag = egui::DragAndDrop::payload::<PieceDrag>(ui.ctx()).map(|d| d.0.clone());
+        let speaker_drag = egui::DragAndDrop::payload::<SpeakerDrag>(ui.ctx()).map(|d| d.0);
+        let released = ui.input(|i| i.pointer.any_released());
+        let pointer = ui.ctx().pointer_hover_pos();
+        let mut give: Option<(u64, Option<Vec<u64>>, Option<u32>)> = None;
+        let mut delete = None;
         for row in shown.chunks(columns) {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 for id in row {
-                    if let Some(card) = store.card(*id) {
-                        let number = store.cards.iter().position(|c| c.id == *id).unwrap_or(0) + 1;
-                        let collection = if self.filter.is_none() { store.collection_name(card.collection).map(str::to_owned) } else { None };
-                        if paint_card(ui, card, number, card_width, self.selected_card == Some(*id), collection.as_deref()).clicked() {
+                    let Some(card) = store.card(*id) else { continue };
+                    let number = store.cards.iter().position(|c| c.id == *id).unwrap_or(0) + 1;
+                    let collection = if self.filter.is_none() { store.collection_name(card.collection).map(str::to_owned) } else { None };
+                    let dropping = (piece_drag.is_some() || speaker_drag.is_some()) && pointer.is_some_and(|p| ui.max_rect().contains(p));
+                    let response = paint_card(ui, card, number, card_width, self.selected_card == Some(*id), collection.as_deref());
+                    let hot = dropping && pointer.is_some_and(|p| response.rect.contains(p));
+                    if hot {
+                        ui.painter().rect_stroke(response.rect.expand(1.0), 0.0, Stroke::new(2.0_f32, theme::accent()));
+                        if released {
+                            give = Some((*id, piece_drag.clone(), speaker_drag));
+                            egui::DragAndDrop::clear_payload(ui.ctx());
+                        }
+                    }
+                    // Rename and delete, at the card's top right.
+                    let show_tools = response.hovered() || self.selected_card == Some(*id);
+                    let delete_rect = Rect::from_min_size(Pos2::new(response.rect.right() - 40.0, response.rect.top() + 3.0), Vec2::new(16.0, 16.0));
+                    let rename_rect = Rect::from_min_size(Pos2::new(response.rect.right() - 58.0, response.rect.top() + 3.0), Vec2::new(16.0, 16.0));
+                    if show_tools {
+                        let d = ui.interact(delete_rect, egui::Id::new(("salin_card_delete", *id)), Sense::click()).on_hover_text("Delete this person (Delete key). Ctrl+Z brings them back.");
+                        let r = ui.interact(rename_rect, egui::Id::new(("salin_card_rename", *id)), Sense::click()).on_hover_text("Rename (double-click the card or F2)");
+                        let tint = |hot: bool| if hot { Color32::WHITE } else { theme::muted() };
+                        ui.painter().text(delete_rect.center(), Align2::CENTER_CENTER, "🗑", FontId::proportional(11.0), tint(d.hovered()));
+                        ui.painter().text(rename_rect.center(), Align2::CENTER_CENTER, "✎", FontId::proportional(12.0), tint(r.hovered()));
+                        if d.clicked() {
+                            delete = Some(*id);
+                        }
+                        if r.clicked() {
                             self.selected_card = Some(*id);
-                            self.assign_to = Some(*id);
-                            self.confirm_delete = None;
+                            self.finder.renaming = Some((Rename::Card(*id), card.name.clone()));
+                        }
+                    }
+                    let renaming = matches!(&self.finder.renaming, Some((Rename::Card(r), _)) if r == id);
+                    if renaming {
+                        let field = Rect::from_min_size(response.rect.min + Vec2::new(34.0, 3.0), Vec2::new((card_width - 98.0).max(60.0), 18.0));
+                        if let Some((_, text)) = &mut self.finder.renaming {
+                            let mut text_now = text.clone();
+                            let done = controls::rename_box(ui, Some(field), &mut text_now);
+                            *text = text_now.clone();
+                            if let Some(keep) = done {
+                                self.finder.renaming = None;
+                                let name = text_now.trim().to_owned();
+                                if keep && !name.is_empty() && card.name != name {
+                                    let old = card.name.clone();
+                                    self.finder.remember_step(Undo::CardName { id: *id, name: old });
+                                    if let Some(c) = store.card_mut(*id) {
+                                        c.name = name;
+                                    }
+                                    changed = true;
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                    if response.double_clicked() {
+                        self.selected_card = Some(*id);
+                        self.finder.renaming = Some((Rename::Card(*id), card.name.clone()));
+                    } else if response.clicked() {
+                        self.selected_card = Some(*id);
+                        self.assign_to = Some(*id);
+                    }
+                    if response.drag_started() {
+                        egui::DragAndDrop::set_payload(ui.ctx(), CardDrag(*id));
+                    }
+                    if response.dragged() {
+                        speakers::drag_hint(ui, &format!("{}: drop on a collection", card.name));
+                    }
+                    let name = card.name.clone();
+                    let enabled = card.enabled;
+                    let collections: Vec<(Option<u64>, String)> = std::iter::once((None, "No collection".to_owned())).chain(store.collections.iter().map(|c| (Some(c.id), c.name.clone()))).collect();
+                    let mut move_to = None;
+                    let mut toggle = false;
+                    response.context_menu(|ui| {
+                        if ui.button("✎ Rename").clicked() {
+                            self.finder.renaming = Some((Rename::Card(*id), name.clone()));
+                            ui.close_menu();
+                        }
+                        if ui.button(if enabled { "Don't use for live names" } else { "Use for live names" }).clicked() {
+                            toggle = true;
+                            ui.close_menu();
+                        }
+                        ui.menu_button("Move to collection", |ui| {
+                            for (c, cname) in &collections {
+                                if ui.button(cname).clicked() {
+                                    move_to = Some(*c);
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                        ui.separator();
+                        if ui.button("🗑 Delete").clicked() {
+                            delete = Some(*id);
+                            ui.close_menu();
+                        }
+                    });
+                    if let Some(c) = store.card_mut(*id) {
+                        if toggle {
+                            c.enabled = !c.enabled;
+                            changed = true;
+                        }
+                        if let Some(collection) = move_to {
+                            c.collection = collection;
+                            changed = true;
                         }
                     }
                 }
             });
             ui.add_space(gap - 4.0);
         }
-        if let Some(id) = self.selected_card {
-            if store.card(id).is_none() {
-                self.selected_card = None;
-            } else {
-                controls::section_divider(ui);
-                changed |= self.card_details(ui, store, id, model_ready);
-            }
+        let gave = give.is_some();
+        if let Some((card, pieces, speaker)) = give {
+            let actions = match (pieces, speaker) {
+                (Some(ids), _) => self.finder.assign(store, card, ids, &settings.find),
+                (None, Some(g)) => self.finder.pair(store, g, card, &settings.find),
+                _ => Vec::new(),
+            };
+            self.selected_card = Some(card);
+            changed |= self.act(actions, store, ctx, &settings.find);
+        }
+        // While pieces or a speaker are dragged: a place to drop them for a new person.
+        let mut new_zone = false;
+        if piece_drag.is_some() || speaker_drag.is_some() {
+            let (zone, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 40.0), Sense::hover());
+            let hot = pointer.is_some_and(|p| zone.contains(p));
+            ui.painter().rect_stroke(zone.shrink(1.0), 0.0, Stroke::new(if hot { 2.0_f32 } else { 1.0_f32 }, if hot { theme::accent() } else { theme::muted() }));
+            ui.painter().text(zone.center(), Align2::CENTER_CENTER, "Drop here for a new person", FontId::proportional(12.0), if hot { theme::accent() } else { theme::muted() });
+            new_zone = hot && released;
+        }
+        if !gave && new_zone {
+            let card = store.add_card(None, self.filter.flatten());
+            let actions = match (piece_drag, speaker_drag) {
+                (Some(ids), _) => self.finder.assign(store, card, ids, &settings.find),
+                (None, Some(g)) => self.finder.pair(store, g, card, &settings.find),
+                _ => Vec::new(),
+            };
+            egui::DragAndDrop::clear_payload(ui.ctx());
+            self.selected_card = Some(card);
+            changed = true;
+            changed |= self.act(actions, store, ctx, &settings.find);
+        }
+        if let Some(id) = delete {
+            changed |= self.delete_card(store, id);
         }
         changed
     }
@@ -1206,21 +1553,36 @@ impl VoiceIdPage {
         let collections: Vec<(Option<u64>, String)> = std::iter::once((None, "None".to_owned()))
             .chain(store.collections.iter().map(|c| (Some(c.id), c.name.clone())))
             .collect();
+        let number = store.cards.iter().position(|c| c.id == id).map(|i| i + 1).unwrap_or(0);
         let Some(card) = store.card_mut(id) else { return false };
-        controls::section_title(ui, "Selected VoiceID");
+        ui.horizontal(|ui| {
+            controls::section_title(ui, &format!("Person #{number}"));
+            if number <= 9 {
+                ui.label(RichText::new(format!("press {number} to give the selected pieces to them")).size(10.0).color(theme::muted()));
+            }
+        });
+        let mut old_name = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             let (rect, _) = ui.allocate_exact_size(Vec2::new(92.0, 18.0), Sense::hover());
             ui.painter().text(rect.left_center(), Align2::LEFT_CENTER, "Name", egui::TextStyle::Body.resolve(ui.style()), ui.visuals().text_color());
+            let before = card.name.clone();
             let edit = ui.add(egui::TextEdit::singleline(&mut card.name).desired_width(f32::INFINITY).hint_text("Who is this?"));
             if self.focus_name {
                 edit.request_focus();
                 self.focus_name = false;
             }
+            if edit.gained_focus() {
+                old_name = Some(before);
+            }
             if edit.changed() {
                 changed = true;
             }
         });
+        if let Some(name) = old_name {
+            self.finder.remember_step(Undo::CardName { id, name });
+        }
+        let Some(card) = store.card_mut(id) else { return changed };
         let before = card.color;
         controls::color_row(ui, "Colour", "The colour of this person's lines.", &mut card.color, before);
         changed |= card.color != before;
@@ -1228,9 +1590,9 @@ impl VoiceIdPage {
         changed |= ui.checkbox(&mut card.enabled, "Use for live names").on_hover_text("Off keeps the card but never names a line with it.").changed();
         let seconds = card.speech_seconds();
         let (hint, color) = match voiceid::quality(seconds) {
-            Quality::Empty => ("No clips yet: mark a part where only this person talks and press Add clip.", BAD),
-            Quality::Weak => ("Weak: add more clips (30 s of speech or more works best).", BAD),
-            Quality::Fair => ("Fair: more clips from other videos will make it more reliable.", WARN),
+            Quality::Empty => ("No speech yet: give this person pieces from the lanes, or mark a part and press Add.", BAD),
+            Quality::Weak => ("Weak: add more speech (30 s or more works best).", BAD),
+            Quality::Fair => ("Fair: more speech from other videos will make it more reliable.", WARN),
             Quality::Good => ("Good.", GOOD),
         };
         ui.horizontal(|ui| {
@@ -1241,7 +1603,7 @@ impl VoiceIdPage {
         });
         ui.label(RichText::new(hint).size(10.0).color(color));
         if !model_ready {
-            ui.label(RichText::new("The voiceprint model is needed to add clips.").size(10.0).color(WARN));
+            ui.label(RichText::new("The voiceprint model is needed to add speech.").size(10.0).color(WARN));
         }
         if !card.clips.is_empty() {
             controls::section_title(ui, "Clips");
@@ -1271,78 +1633,72 @@ impl VoiceIdPage {
             }
         }
         ui.add_space(4.0);
-        if self.confirm_delete == Some(id) {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("Delete this VoiceID and its clips?").color(BAD));
-                if ui.button(RichText::new("Delete").color(BAD)).clicked() {
-                    store.cards.retain(|c| c.id != id);
-                    self.added.retain(|c| c.card != id);
-                    self.selected_card = None;
-                    self.confirm_delete = None;
-                    changed = true;
-                }
-                if ui.button("Keep").clicked() {
-                    self.confirm_delete = None;
-                }
-            });
-        } else if ui.button("Delete VoiceID").clicked() {
-            self.confirm_delete = Some(id);
+        if ui.button(RichText::new("🗑 Delete person").color(BAD)).on_hover_text("Delete this card and its clips (Delete key). Ctrl+Z brings it back.").clicked() {
+            changed |= self.delete_card(store, id);
         }
         changed
     }
 }
 
-/// The Matching side: when a line gets a name and how it looks.
+/// The Matching tab: when a line gets a name and how it looks.
 fn matching_settings(ui: &mut egui::Ui, store: &Store, s: &mut MatchSettings, isolation_ready: bool) {
     let d = MatchSettings::default();
-    controls::section_title(ui, "Live names");
-    ui.checkbox(&mut s.enabled, "Name who is speaking").on_hover_text("Adds the VoiceID name to each translated line.");
-    let mut collections: Vec<(Option<u64>, String)> = vec![(None, "All VoiceIDs".to_owned())];
-    collections.extend(store.collections.iter().map(|c| (Some(c.id), c.name.clone())));
-    if s.collection.is_some_and(|id| store.collections.iter().all(|c| c.id != id)) {
-        s.collection = None;
-    }
-    controls::dropdown_row(ui, "salin_match_collection", "Use", "Only these people are matched. Pick the group you are watching: fewer people means fewer mix-ups.", &mut s.collection, &collections);
-    let styles = vec![
-        (LabelStyle::Both, "Name and colour".to_owned()),
-        (LabelStyle::Name, "Name only".to_owned()),
-        (LabelStyle::Colour, "Colour only".to_owned()),
-    ];
-    controls::dropdown_row(ui, "salin_match_style", "Show as", "Name: \"Ana: text\". Colour: the line in Ana's colour.", &mut s.style, &styles);
-    ui.checkbox(&mut s.show_percent, "Show how sure (%)").on_hover_text("Adds the match percentage, handy while tuning.");
-    // [Claude] 1.0.1: voice isolation for live lines.
-    ui.checkbox(&mut s.clean_live, "Remove music before naming").on_hover_text("Cleans each translated line's sound (music, laughter, effects) before comparing its voice, with the Strength from the Speakers side. Only the naming uses it; the translation hears the normal sound. Adds about 0.2 s per line.");
-    if s.clean_live && !isolation_ready {
-        ui.label(RichText::new("Needs the voice isolation models (download them on the Speakers side). Until then lines are compared as they are.").size(10.0).color(WARN));
-    }
-    controls::section_divider(ui);
-    controls::section_title(ui, "Matching");
-    let mut confidence = s.confidence * 100.0;
-    if controls::slider_f32(ui, &mut confidence, 10.0..=95.0, 1.0, "Needed", " %", "How alike a line's voice and a VoiceID must be to show the name. Higher: fewer wrong names, more lines without a name.", d.confidence * 100.0) {
-        s.confidence = confidence / 100.0;
-    }
-    let mut lead = s.lead * 100.0;
-    if controls::slider_f32(ui, &mut lead, 0.0..=30.0, 1.0, "Lead", " %", "How much better the best VoiceID must be than the next best. Raise it when two people who sound alike get mixed up.", d.lead * 100.0) {
-        s.lead = lead / 100.0;
-    }
-    controls::slider_f32(ui, &mut s.min_speech, 0.5..=4.0, 0.1, "Shortest", " s", "Lines with less speech than this get no name. Very short lines (\"yes\", laughs) are hard to tell apart.", d.min_speech);
-    let unsure = vec![(WhenUnsure::Nothing, "No name".to_owned()), (WhenUnsure::Guess, "Guess (Name?)".to_owned())];
-    controls::dropdown_row(ui, "salin_match_unsure", "When unsure", "What a line shows when the best match is close but not sure.", &mut s.when_unsure, &unsure);
-    if s.when_unsure == WhenUnsure::Guess {
-        let mut range = s.guess_range * 100.0;
-        if controls::slider_f32(ui, &mut range, 0.0..=30.0, 1.0, "Guess range", " %", "How far below Needed a match may be and still be shown as a guess.", d.guess_range * 100.0) {
-            s.guess_range = range / 100.0;
+    // [Claude] 1.0.3: the sections sit side by side when the panel is wide.
+    controls::flow_sections(ui, "salin_matching", 3, 320.0, |ui, i| match i {
+        0 => {
+            controls::section_title(ui, "Live names");
+            ui.checkbox(&mut s.enabled, "Name who is speaking").on_hover_text("Adds the VoiceID name to each translated line.");
+            let mut collections: Vec<(Option<u64>, String)> = vec![(None, "All VoiceIDs".to_owned())];
+            collections.extend(store.collections.iter().map(|c| (Some(c.id), c.name.clone())));
+            if s.collection.is_some_and(|id| store.collections.iter().all(|c| c.id != id)) {
+                s.collection = None;
+            }
+            controls::dropdown_row(ui, "salin_match_collection", "Use", "Only these people are matched. Pick the group you are watching: fewer people means fewer mix-ups.", &mut s.collection, &collections);
+            let styles = vec![
+                (LabelStyle::Both, "Name and colour".to_owned()),
+                (LabelStyle::Name, "Name only".to_owned()),
+                (LabelStyle::Colour, "Colour only".to_owned()),
+            ];
+            controls::dropdown_row(ui, "salin_match_style", "Show as", "Name: \"Ana: text\". Colour: the line in Ana's colour.", &mut s.style, &styles);
+            ui.checkbox(&mut s.show_percent, "Show how sure (%)").on_hover_text("Adds the match percentage, handy while tuning.");
+            // [Claude] 1.0.1: voice isolation for live lines.
+            ui.checkbox(&mut s.clean_live, "Remove music before naming").on_hover_text("Cleans each translated line's sound (music, laughter, effects) before comparing its voice, with the Strength from the Speakers tab. Only the naming uses it; the translation hears the normal sound. Adds about 0.2 s per line.");
+            if s.clean_live && !isolation_ready {
+                ui.label(RichText::new("Needs the voice isolation models (download them on the Speakers tab). Until then lines are compared as they are.").size(10.0).color(WARN));
+            }
         }
-    }
-    controls::section_divider(ui);
-    let in_use = Matcher::new(store, s).card_count();
-    ui.label(RichText::new(format!("{in_use} VoiceID{} with clips in use.", if in_use == 1 { "" } else { "s" })).size(10.0).color(theme::muted()));
-    ui.label(RichText::new("Tip: open a video, press Test under the timeline, then move these sliders and watch the names change.").size(10.0).color(theme::muted()));
+        1 => {
+            controls::section_title(ui, "Matching");
+            let mut confidence = s.confidence * 100.0;
+            if controls::slider_f32(ui, &mut confidence, 10.0..=95.0, 1.0, "Needed", " %", "How alike a line's voice and a VoiceID must be to show the name. Higher: fewer wrong names, more lines without a name.", d.confidence * 100.0) {
+                s.confidence = confidence / 100.0;
+            }
+            let mut lead = s.lead * 100.0;
+            if controls::slider_f32(ui, &mut lead, 0.0..=30.0, 1.0, "Lead", " %", "How much better the best VoiceID must be than the next best. Raise it when two people who sound alike get mixed up.", d.lead * 100.0) {
+                s.lead = lead / 100.0;
+            }
+            controls::slider_f32(ui, &mut s.min_speech, 0.5..=4.0, 0.1, "Shortest", " s", "Lines with less speech than this get no name. Very short lines (\"yes\", laughs) are hard to tell apart.", d.min_speech);
+            let unsure = vec![(WhenUnsure::Nothing, "No name".to_owned()), (WhenUnsure::Guess, "Guess (Name?)".to_owned())];
+            controls::dropdown_row(ui, "salin_match_unsure", "When unsure", "What a line shows when the best match is close but not sure.", &mut s.when_unsure, &unsure);
+            if s.when_unsure == WhenUnsure::Guess {
+                let mut range = s.guess_range * 100.0;
+                if controls::slider_f32(ui, &mut range, 0.0..=30.0, 1.0, "Guess range", " %", "How far below Needed a match may be and still be shown as a guess.", d.guess_range * 100.0) {
+                    s.guess_range = range / 100.0;
+                }
+            }
+        }
+        _ => {
+            let in_use = Matcher::new(store, s).card_count();
+            ui.label(RichText::new(format!("{in_use} VoiceID{} with clips in use.", if in_use == 1 { "" } else { "s" })).size(10.0).color(theme::muted()));
+            ui.label(RichText::new("Tip: open a video, press Test under the timeline, then move these sliders and watch the names change.").size(10.0).color(theme::muted()));
+        }
+    });
 }
 
 fn paint_card(ui: &mut egui::Ui, card: &Card, number: usize, width: f32, selected: bool, collection: Option<&str>) -> egui::Response {
     let height = if collection.is_some() { 66.0 } else { 54.0 };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    // [Claude] 1.0.3: cards can be dragged onto a collection.
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click_and_drag());
     let painter = ui.painter_at(rect.expand(2.0));
     let hovered = response.hovered();
     painter.rect_filled(rect, 0.0, if hovered { Color32::from_rgb(32, 36, 45) } else { theme::grip_fill() });
@@ -1380,7 +1736,12 @@ fn paint_card(ui: &mut egui::Ui, card: &Card, number: usize, width: f32, selecte
     // Bakal's card frame: selected bright blue 2 px, otherwise grey.
     let (stroke_width, stroke_color) = if selected { (2.0_f32, SELECTED) } else { (1.0_f32, Color32::from_gray(60)) };
     painter.rect_stroke(rect, 0.0, Stroke::new(stroke_width, stroke_color));
-    response.on_hover_text(if card.enabled { "Click to select" } else { "Click to select · not used for live names" })
+    let tip = format!(
+        "#{number} {}{}\nClick: select · Double-click or F2: rename · Drag onto a collection · Right-click: more\nSelect pieces in the lanes and press {number} to give them to this person, or drag them here",
+        card.name,
+        if card.enabled { "" } else { " (not used for live names)" }
+    );
+    response.on_hover_text(tip)
 }
 
 /// Runs work with the voiceprint model, loading it the first time.
@@ -1437,14 +1798,9 @@ fn nice_step(wanted: f64) -> f64 {
 mod tests {
     use super::*;
 
-    /// The whole VoiceID page, off screen, with a file open, speakers found
-    /// and cards with an odd clip: every side tab at several window sizes.
-    #[test]
-    fn page_draws_every_side_headless() {
-        let ctx = egui::Context::default();
-        theme::apply(&ctx);
-        let dir = std::env::temp_dir().join(format!("salin-page-test-{}", std::process::id()));
-        let mut page = VoiceIdPage::new(dir.clone(), dir.join("models").join("none.onnx"));
+    /// A page with a file open, speakers found and cards with an odd clip.
+    fn page_with_speakers(dir: &std::path::Path) -> (VoiceIdPage, Store, MatchSettings, u64) {
+        let mut page = VoiceIdPage::new(dir.to_path_buf(), dir.join("models").join("none.onnx"));
         let samples: Vec<f32> = (0..SAMPLE_RATE * 30).map(|i| 0.3 * ((i as f32) * 0.03).sin() * (((i / 8000) % 3) as f32 / 2.0)).collect();
         let peaks = samples
             .chunks(PEAK_SAMPLES)
@@ -1480,13 +1836,25 @@ mod tests {
         store.add_clip(a, vec![print(5)], 3.0);
         let b = store.add_card(Some("Bea".to_owned()), None);
         store.add_clip(b, vec![print(0)], 8.0);
-        page.finder.groups[0].card = Some(a);
         page.selected_card = Some(a);
         page.test_lines = vec![TestLine { start: 1.0, end: 3.0, speech: 1.8, print: Some(print(0)) }, TestLine { start: 4.0, end: 4.3, speech: 0.2, print: None }];
+        (page, store, settings, a)
+    }
+
+    /// [Claude] 1.0.3: every one of the page's tabs, off screen, at panel sizes
+    /// from a phone-sized corner to a maximized window: nothing panics and
+    /// nothing is wider than its panel.
+    #[test]
+    fn page_tabs_draw_headless() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let dir = std::env::temp_dir().join(format!("salin-page-test-{}", std::process::id()));
+        let (mut page, mut store, mut settings, a) = page_with_speakers(&dir);
+        page.finder.groups[0].card = Some(a);
+        page.finder.selected = vec![1, 3];
         let mut time = 0.0;
-        for side in [Side::People, Side::Speakers, Side::Map, Side::Matching] {
-            page.side = side;
-            for size in [Vec2::new(1240.0, 820.0), Vec2::new(900.0, 560.0), Vec2::new(1920.0, 1080.0), Vec2::new(880.0, 600.0), Vec2::new(400.0, 560.0), Vec2::new(340.0, 340.0), Vec2::new(300.0, 200.0)] {
+        for tab in 0..5 {
+            for size in [Vec2::new(1240.0, 820.0), Vec2::new(640.0, 560.0), Vec2::new(1920.0, 1080.0), Vec2::new(380.0, 340.0), Vec2::new(300.0, 200.0)] {
                 for _ in 0..3 {
                     time += 0.05;
                     let input = egui::RawInput {
@@ -1497,34 +1865,67 @@ mod tests {
                     };
                     let mut used = 0.0_f32;
                     let _ = ctx.run(input, |ctx| {
+                        page.tick(ctx, &mut store, &mut settings, Keys { media: true, people: true });
                         egui::CentralPanel::default().show(ctx, |ui| {
-                            page.show(ui, &mut store, &mut settings, true, &mut |_ui| {});
+                            match tab {
+                                0 => {
+                                    page.media_tab(ui, &mut store, &settings, true);
+                                }
+                                1 => {
+                                    page.people_tab(ui, &mut store, &settings, true);
+                                }
+                                2 => {
+                                    page.speakers_tab(ui, &mut store, &mut settings, true);
+                                }
+                                3 => {
+                                    page.map_tab(ui, &mut store, &settings);
+                                }
+                                _ => page.matching_tab(ui, &store, &mut settings),
+                            }
                             used = ui.min_rect().width();
                         });
                     });
-                    // [Claude] 1.0.2: nothing pushes past the window's width.
-                    if size.x >= 340.0 {
-                        assert!(used <= size.x + 0.5, "{side:?} at {size:?} is {used} wide");
+                    if size.x >= 380.0 {
+                        assert!(used <= size.x + 0.5, "tab {tab} at {size:?} is {used} wide");
                     }
                 }
             }
         }
-        // Wide and narrow, with a gap between so it doesn't flicker.
-        let mut layout_at = |width: f32| {
-            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 700.0))), ..Default::default() };
-            let _ = ctx.run(input, |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    page.show(ui, &mut store, &mut settings, true, &mut |_ui| {});
-                });
-            });
-            page.wide
-        };
-        assert!(layout_at(1240.0));
-        assert!(layout_at(890.0));
-        assert!(!layout_at(840.0));
-        assert!(!layout_at(890.0));
-        assert!(layout_at(960.0));
         page.cleanup();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// [Claude] 1.0.3: pressing a number gives the selection to that person
+    /// (a new person past the last card); deleting a card and Ctrl+Z.
+    #[test]
+    fn numbers_give_pieces_and_undo_brings_cards_back() {
+        let dir = std::env::temp_dir().join(format!("salin-page-numbers-{}", std::process::id()));
+        let (mut page, mut store, settings, a) = page_with_speakers(&dir);
+        let ctx = egui::Context::default();
+        // Speaker B (lane 2) has pieces 2, 6, 10: all of them selected pairs the lane.
+        page.finder.selected = vec![2, 6, 10];
+        page.give_number(&ctx, &mut store, &settings, 1);
+        assert_eq!(page.finder.groups.iter().find(|g| g.id == 2).and_then(|g| g.card), Some(a), "the whole speaker is paired with person 1");
+        // One of Speaker A's pieces to person 3, who doesn't exist yet.
+        page.finder.selected = vec![3];
+        assert!(page.give_number(&ctx, &mut store, &settings, 3), "a new card was made");
+        assert_eq!(store.cards.len(), 3);
+        let new_card = store.cards[2].id;
+        let lane = page.finder.pieces.iter().find(|p| p.id == 3).unwrap().group;
+        assert_eq!(page.finder.groups.iter().find(|g| g.id == lane).and_then(|g| g.card), Some(new_card));
+        assert_ne!(lane, 1, "the piece moved to the new person's lane");
+        // Nothing selected and nothing marked: a hint, no change.
+        page.finder.selected.clear();
+        page.finder.selected_group = None;
+        assert!(!page.give_number(&ctx, &mut store, &settings, 1));
+        // Delete Ana, then Ctrl+Z.
+        assert!(page.delete_card(&mut store, a));
+        assert!(store.card(a).is_none());
+        assert!(page.undo(&mut store, &settings.find));
+        assert_eq!(store.cards[0].name, "Ana", "Ana is back in her place");
+        // The next Ctrl+Z takes back giving piece 3.
+        page.undo(&mut store, &settings.find);
+        assert_eq!(page.finder.pieces.iter().find(|p| p.id == 3).unwrap().group, 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -28,6 +28,8 @@ pub struct Settings {
     /// itself; it opens the way it was left.
     pub window_size: Option<[f32; 2]>,
     pub window_maximized: bool,
+    /// [Claude] 1.0.3: the two halves: which tabs are where, and the divider.
+    pub dock: crate::dock::DockState,
 }
 
 impl Default for Settings {
@@ -42,6 +44,7 @@ impl Default for Settings {
             voiceid: MatchSettings::default(),
             window_size: None,
             window_maximized: false,
+            dock: crate::dock::DockState::default(),
         }
     }
 }

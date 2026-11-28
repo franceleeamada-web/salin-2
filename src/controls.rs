@@ -366,9 +366,144 @@ pub fn section_title(ui: &mut egui::Ui, title: &str) {
     ui.label(egui::RichText::new(title).size(11.0).strong().color(crate::theme::muted()));
 }
 
+/// [Claude] 1.0.3: a name typed in place (double-click or F2). Some(true):
+/// keep it (Enter, or a click somewhere else); Some(false): Esc; None: still
+/// typing. Only one name is typed at a time.
+pub fn rename_box(ui: &mut egui::Ui, rect: Option<Rect>, text: &mut String) -> Option<bool> {
+    let edit = egui::TextEdit::singleline(text).id_salt("salin_rename_box").font(egui::FontId::proportional(12.0)).desired_width(rect.map_or(180.0, |r| r.width()));
+    let response = match rect {
+        Some(r) => ui.put(r, edit),
+        None => ui.add(edit),
+    };
+    let started = response.id.with("salin_rename_started");
+    if ui.ctx().data(|d| d.get_temp::<bool>(started)).is_none() {
+        ui.ctx().data_mut(|d| d.insert_temp(started, true));
+        response.request_focus();
+        return None;
+    }
+    let done = if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        Some(false)
+    } else if response.lost_focus() || !response.has_focus() {
+        Some(true)
+    } else {
+        None
+    };
+    if done.is_some() {
+        ui.ctx().data_mut(|d| d.remove_temp::<bool>(started));
+    }
+    done
+}
+
+/// [Claude] 1.0.3: the gap between columns of sections.
+pub const COLUMN_GAP: f32 = 18.0;
+
+/// [Claude] 1.0.3: how many columns of at least `min_width` fit (1 to 4, and
+/// never more than there are sections).
+pub fn column_count(width: f32, min_width: f32, count: usize) -> usize {
+    (((width + COLUMN_GAP) / (min_width + COLUMN_GAP)).floor() as usize).clamp(1, 4).min(count.max(1))
+}
+
+/// [Claude] 1.0.3: where each column starts when `heights` (in order) are
+/// split into `columns` runs, so the tallest column is as short as it can be.
+/// Sections keep their order: down the first column, then the next.
+pub fn split_columns(heights: &[f32], columns: usize) -> Vec<usize> {
+    let n = heights.len();
+    let columns = columns.clamp(1, n.max(1));
+    let sum = |a: usize, b: usize| heights[a..b].iter().sum::<f32>();
+    // best[k][i]: the tallest column when the first i sections fill k columns.
+    let mut best = vec![vec![f32::INFINITY; n + 1]; columns + 1];
+    let mut from = vec![vec![0usize; n + 1]; columns + 1];
+    best[0][0] = 0.0;
+    for k in 1..=columns {
+        for i in 1..=n {
+            for j in (k - 1)..i {
+                let tallest = best[k - 1][j].max(sum(j, i));
+                if tallest < best[k][i] {
+                    best[k][i] = tallest;
+                    from[k][i] = j;
+                }
+            }
+        }
+    }
+    let mut starts = vec![0; columns];
+    let mut i = n;
+    for k in (1..=columns).rev() {
+        starts[k - 1] = from[k][i];
+        i = from[k][i];
+    }
+    starts
+}
+
+/// [Claude] 1.0.3 (Franz: panels must scale like a desktop app, not a phone):
+/// lays a page's sections out in as many columns as fit, each at least
+/// `min_width` wide; one column in a narrow panel. `section(ui, i)` draws
+/// section i. The columns are balanced by the heights drawn last time.
+pub fn flow_sections(ui: &mut egui::Ui, id: impl std::hash::Hash, count: usize, min_width: f32, mut section: impl FnMut(&mut egui::Ui, usize)) {
+    if count == 0 {
+        return;
+    }
+    let width = ui.available_width();
+    let columns = column_count(width, min_width, count);
+    if columns == 1 {
+        for i in 0..count {
+            if i > 0 {
+                section_divider(ui);
+            }
+            section(ui, i);
+        }
+        return;
+    }
+    let id = egui::Id::new(("salin_flow_sections", id));
+    let heights: Vec<f32> = (0..count).map(|i| ui.ctx().data(|d| d.get_temp::<f32>(id.with(i))).unwrap_or(120.0)).collect();
+    let starts = split_columns(&heights, columns);
+    let column_width = ((width - COLUMN_GAP * (columns - 1) as f32) / columns as f32).floor();
+    let mut measured = heights.clone();
+    let height = ui.available_height().max(0.0);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = COLUMN_GAP;
+        for c in 0..columns {
+            let first = starts[c];
+            let end = starts.get(c + 1).copied().unwrap_or(count);
+            ui.allocate_ui_with_layout(Vec2::new(column_width, height), egui::Layout::top_down(egui::Align::Min), |ui| {
+                ui.set_width(column_width);
+                for i in first..end {
+                    if i > first {
+                        section_divider(ui);
+                    }
+                    let top = ui.cursor().top();
+                    section(ui, i);
+                    measured[i] = ui.cursor().top() - top;
+                }
+            });
+        }
+    });
+    let mut moved = false;
+    for i in 0..count {
+        if (measured[i] - heights[i]).abs() > 1.0 {
+            moved = true;
+            ui.ctx().data_mut(|d| d.insert_temp(id.with(i), measured[i]));
+        }
+    }
+    if moved {
+        ui.ctx().request_repaint();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sections_flow_into_balanced_columns() {
+        assert_eq!(column_count(300.0, 300.0, 5), 1);
+        assert_eq!(column_count(1000.0, 300.0, 5), 3);
+        assert_eq!(column_count(1000.0, 300.0, 2), 2, "never more columns than sections");
+        assert_eq!(column_count(5000.0, 300.0, 9), 4);
+        assert_eq!(split_columns(&[100.0, 100.0, 100.0, 100.0], 2), vec![0, 2]);
+        assert_eq!(split_columns(&[300.0, 50.0, 50.0, 50.0, 50.0], 2), vec![0, 1]);
+        assert_eq!(split_columns(&[10.0, 10.0, 200.0], 3), vec![0, 1, 2]);
+        assert_eq!(split_columns(&[10.0], 3), vec![0]);
+    }
 
     #[test]
     fn wheel_steps_round_and_clamp() {
