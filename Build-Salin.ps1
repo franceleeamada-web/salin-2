@@ -251,19 +251,59 @@ if (-not $ninjaDir) {
     if ($ninjaCommand) { $ninjaDir = Split-Path -Parent $ninjaCommand.Source }
 }
 
+# [Claude] 1.0.1: remember which CMake generator built CUDA on this PC, so the
+# next build goes straight to it and reuses the Whisper library it already
+# compiled (about 7 minutes). Before, every build tried Visual Studio first,
+# failed, and cleaned Whisper twice, so every build compiled it from scratch.
+$generatorMarker = Join-Path $ProjectRoot 'target\salin-cuda-generator.txt'
+$knownGenerator = ''
+if (Test-Path -LiteralPath $generatorMarker) { $knownGenerator = (Get-Content -LiteralPath $generatorMarker -Raw).Trim() }
+function Save-CudaGenerator([string]$name) {
+    New-Item -ItemType Directory -Path (Split-Path $generatorMarker) -Force | Out-Null
+    Set-Content -LiteralPath $generatorMarker -Value $name
+}
+
 if ($cudaAvailable) {
     Write-Host 'CUDA toolkit detected. Trying an NVIDIA CUDA build first.' -ForegroundColor Green
-    $buildExit = Invoke-CargoBuild 'build --release --features cuda' $vcVars $cudaLog
-    if ($buildExit -ne 0 -and $ninjaDir) {
+    $triedVisualStudio = $false
+    if ($knownGenerator -eq 'Ninja' -and $ninjaDir) {
+        # Ninja worked last time; its Whisper build is still in target, so
+        # only what changed is compiled.
+        Write-Host 'Using Ninja for CUDA (it worked on this PC last time).' -ForegroundColor Green
+        $env:PATH = $ninjaDir + ';' + $env:PATH
+        $buildExit = Invoke-CargoBuild 'build --release --features cuda' $vcVars $cudaLog 'Ninja'
+        if ($buildExit -ne 0) {
+            Write-Warning "The CUDA build with Ninja failed (log: $cudaLog). Starting over with the Visual Studio generator."
+            Remove-Item -LiteralPath $generatorMarker -Force -ErrorAction SilentlyContinue
+            Clear-WhisperBuild
+        }
+    }
+    if ($buildExit -ne 0) {
+        if ($knownGenerator -eq 'Ninja' -and -not $ninjaDir) {
+            # Ninja is gone; the Whisper folder it made cannot be reused by Visual Studio.
+            Clear-WhisperBuild
+        }
+        $triedVisualStudio = $true
+        $buildExit = Invoke-CargoBuild 'build --release --features cuda' $vcVars $cudaLog
+        if ($buildExit -eq 0) { Save-CudaGenerator 'Visual Studio' }
+    }
+    if ($buildExit -ne 0 -and $triedVisualStudio -and $ninjaDir) {
         # The Visual Studio generator needs CUDA's Visual Studio integration,
         # which is missing when CUDA was installed before the Build Tools.
         # Ninja calls nvcc directly and does not need it.
         Write-Warning "The CUDA build with the Visual Studio generator failed (log: $cudaLog). Retrying CUDA with Ninja."
         Copy-Item $cudaLog (Join-Path $ProjectRoot 'build-cuda-vs.log') -Force
-        $env:PATH = $ninjaDir + ';' + $env:PATH
+        if ($env:PATH -notlike "$ninjaDir;*") { $env:PATH = $ninjaDir + ';' + $env:PATH }
         Clear-WhisperBuild
         $buildExit = Invoke-CargoBuild 'build --release --features cuda' $vcVars $cudaLog 'Ninja'
-        Clear-WhisperBuild
+        if ($buildExit -eq 0) {
+            # Keep the Ninja-built Whisper for the next build.
+            Save-CudaGenerator 'Ninja'
+        } else {
+            # The CPU fallback below uses the Visual Studio generator.
+            Remove-Item -LiteralPath $generatorMarker -Force -ErrorAction SilentlyContinue
+            Clear-WhisperBuild
+        }
     }
     if ($buildExit -ne 0) {
         Write-Host ''
