@@ -4,6 +4,7 @@
 //! Only voiceprints are kept (numbers, in voiceid/voiceid.json). No audio is
 //! saved: a clip records how much speech it had and when it was added.
 
+use crate::diarize::{Grouping, ScanDetail};
 use crate::voiceprint::{self, EMBEDDING_SIZE};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -288,6 +289,11 @@ pub struct MatchSettings {
     pub guess_range: f32,
     pub show_percent: bool,
     pub style: LabelStyle,
+    /// [Claude] 1.0.1: remove music and background sound from each line
+    /// before comparing it (when the voice isolation models are installed).
+    pub clean_live: bool,
+    /// [Claude] 1.0.1: Find speakers and voice isolation on the VoiceID page.
+    pub find: FindSettings,
 }
 
 impl Default for MatchSettings {
@@ -302,8 +308,141 @@ impl Default for MatchSettings {
             guess_range: 0.10,
             show_percent: false,
             style: LabelStyle::Both,
+            clean_live: true,
+            find: FindSettings::default(),
         }
     }
+}
+
+/// [Claude] 1.0.1: what happens to speech where two people talk at once.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlapMode {
+    /// Left out of voiceprints (each voice stays clean).
+    Skip,
+    /// Used like any other speech.
+    Keep,
+}
+
+/// [Claude] 1.0.1: Find speakers and voice isolation settings.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FindSettings {
+    /// Remove music, laughter and sound effects before finding speakers and
+    /// making voiceprints.
+    pub isolate: bool,
+    /// 0–1: how much of the non-voice sound is removed.
+    pub strength: f32,
+    /// 0: find out how many people there are; otherwise exactly this many.
+    pub speakers: u32,
+    /// 0–1: strict keeps similar voices apart (may split one person in two),
+    /// loose joins them (may merge two people).
+    pub strictness: f32,
+    /// Pieces shorter than this (seconds) are left out.
+    pub shortest: f32,
+    /// Silences shorter than this (seconds) inside one person's speech don't
+    /// split it.
+    pub gap: f32,
+    /// Seconds added before and after each piece.
+    pub padding: f32,
+    pub overlap: OverlapMode,
+    /// Speakers with less speech than this (seconds) go to Unsorted.
+    pub smallest_group: f32,
+    pub detail: ScanDetail,
+    /// 0–1: speakers at least this alike get a "same voice?" link.
+    pub link_at: f32,
+    /// Coloured wave badges on the video for whoever is talking.
+    pub badges: bool,
+}
+
+impl Default for FindSettings {
+    fn default() -> Self {
+        Self {
+            isolate: true,
+            strength: 0.9,
+            speakers: 0,
+            strictness: 0.5,
+            shortest: 0.5,
+            gap: 0.5,
+            padding: 0.1,
+            overlap: OverlapMode::Skip,
+            smallest_group: 2.0,
+            detail: ScanDetail::Normal,
+            link_at: 0.6,
+            badges: true,
+        }
+    }
+}
+
+impl FindSettings {
+    pub fn grouping(&self) -> Grouping {
+        Grouping {
+            speakers: (self.speakers > 0).then_some(self.speakers as usize),
+            threshold: 0.95 - 0.5 * self.strictness.clamp(0.0, 1.0),
+            shortest: self.shortest,
+            gap: self.gap,
+            padding: self.padding,
+            smallest_group: self.smallest_group,
+        }
+    }
+}
+
+/// [Claude] 1.0.1: a clip whose voice is less alike than this to the rest of
+/// its card is flagged (it was probably given to the wrong person).
+pub const ODD_CLIP: f32 = 0.35;
+/// [Claude] 1.0.1: two cards at least this alike get a warning.
+pub const SIMILAR_CARDS: f32 = 0.70;
+
+fn mean_print<'a>(prints: impl Iterator<Item = &'a Vec<f32>>) -> Option<Vec<f32>> {
+    let mut sum = vec![0.0_f32; EMBEDDING_SIZE];
+    let mut count = 0;
+    for print in prints {
+        if print.len() == EMBEDDING_SIZE {
+            for (total, value) in sum.iter_mut().zip(print) {
+                *total += value;
+            }
+            count += 1;
+        }
+    }
+    if count == 0 { None } else { voiceprint::normalized(sum) }
+}
+
+/// [Claude] 1.0.1: clips that don't sound like the rest of their card: the
+/// clip's index and how alike (0–1) it is to the card's other clips.
+pub fn odd_clips(card: &Card) -> Vec<(usize, f32)> {
+    if card.clips.len() < 2 {
+        return Vec::new();
+    }
+    let mut odd = Vec::new();
+    for (index, clip) in card.clips.iter().enumerate() {
+        let (Some(mine), Some(rest)) = (
+            mean_print(clip.voiceprints.iter()),
+            mean_print(card.clips.iter().enumerate().filter(|(i, _)| *i != index).flat_map(|(_, c)| c.voiceprints.iter())),
+        ) else {
+            continue;
+        };
+        let score = voiceprint::similarity(&mine, &rest);
+        if score < ODD_CLIP {
+            odd.push((index, score));
+        }
+    }
+    odd
+}
+
+/// [Claude] 1.0.1: pairs of cards that sound very alike, most alike first.
+pub fn similar_cards(store: &Store) -> Vec<(u64, u64, f32)> {
+    let voices: Vec<(u64, Vec<f32>)> = store.cards.iter().filter_map(|card| Some((card.id, card.centroid()?))).collect();
+    let mut pairs = Vec::new();
+    for (i, (a, va)) in voices.iter().enumerate() {
+        for (b, vb) in &voices[i + 1..] {
+            let score = voiceprint::similarity(va, vb);
+            if score >= SIMILAR_CARDS {
+                pairs.push((*a, *b, score));
+            }
+        }
+    }
+    pairs.sort_by(|x, y| y.2.total_cmp(&x.2));
+    pairs
 }
 
 /// Who said a line, as shown on it.
@@ -537,6 +676,30 @@ mod tests {
         store.remove_collection(group);
         assert_eq!(store.cards.len(), 2);
         assert!(store.cards.iter().all(|card| card.collection.is_none()));
+    }
+
+    #[test]
+    fn odd_clip_and_similar_cards_are_found() {
+        let (mut store, a, b) = store_with_two_people();
+        store.add_clip(a, vec![print(0), mixed(0, 2, 0.1)], 5.0);
+        assert!(odd_clips(store.card(a).unwrap()).is_empty());
+        store.add_clip(a, vec![print(1)], 5.0);
+        let odd = odd_clips(store.card(a).unwrap());
+        assert_eq!(odd.len(), 1);
+        assert_eq!(odd[0].0, 2);
+        assert!(similar_cards(&store).is_empty());
+        store.add_clip(b, vec![print(0), print(0), print(0)], 5.0);
+        let c = store.add_card(Some("Cy".to_owned()), None);
+        store.add_clip(c, vec![mixed(1, 0, 0.45)], 5.0);
+        assert!(similar_cards(&store).iter().any(|(x, y, _)| (*x == b && *y == c) || (*x == c && *y == b)));
+    }
+
+    #[test]
+    fn old_settings_get_find_defaults() {
+        let s: MatchSettings = serde_json::from_str(r#"{ "confidence": 0.5 }"#).unwrap();
+        assert_eq!(s.confidence, 0.5);
+        assert_eq!(s.find, FindSettings::default());
+        assert!(s.clean_live);
     }
 
     #[test]

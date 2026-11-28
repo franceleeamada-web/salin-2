@@ -53,7 +53,9 @@ VoiceID adds the name of the person speaking to each subtitle, for example `Ana:
 
 VoiceID does not change anyone's voice. It only recognises voices: for each person you make a **VoiceID card**, give it a few clips of that person talking, and Salin compares every translated line with the cards.
 
-The first time, the **People** side panel offers to download the voiceprint model (about 27 MB).
+The first time, the **People** side panel offers to download the voiceprint model (about 27 MB). Finding speakers automatically needs one more small model, and voice isolation two more; the **Speakers** side panel offers them.
+
+The side panel has four parts: **People** (the cards), **Speakers** (voice isolation and Find speakers), **Map** (the voice map) and **Matching** (when a line gets a name).
 
 ### Opening a file
 
@@ -109,6 +111,7 @@ The **Matching** side panel decides when a line gets a name and how it looks.
 - **Lead**: how much better the best card must be than the second best. Raise it when two people who sound alike get mixed up.
 - **Shortest**: lines with less speech than this get no name. Short lines like "yes" or a laugh are hard to tell apart.
 - **When unsure**: show no name, or show the best guess with a question mark (`Ana?: text`). **Guess range** sets how far below Needed a guess may be.
+- **Remove music before naming**: cleans each line's sound (music, laughter, effects) before comparing its voice, with the Strength from the Speakers side. It needs the voice isolation models and adds about 0.2 seconds per line.
 
 ### Test
 
@@ -119,6 +122,76 @@ The **Matching** side panel decides when a line gets a name and how it looks.
 - Move the Matching sliders and the results change straight away. Click a line to hear it.
 - Test uses only VoiceID; it does not translate.
 
+### Voice isolation
+
+Variety shows are full of background music, laughter and sound effects. **Voice isolation** removes them so only voices are left, before Salin finds speakers or makes voiceprints. It is on the **Speakers** side panel.
+
+- **Remove music and background sound** turns it on (it is on by default). The first time, press **Download** for its two models (about 79 MB).
+- When a file is opened, Salin cleans its voices in the background (about 1 to 3 minutes per hour of video). "Voices cleaned." shows when it is done.
+- **Strength**: how much of the non-voice sound is removed. Lower it if voices start to sound thin or robotic.
+- **Hear**: switch the player between the **Original** sound and **Voices only**, to hear what the cleaning does. Changing Strength switches back to Original; pick Voices only again to hear the new strength.
+- Clips you add, Test and Find speakers all use the cleaned voices while isolation is on. Live naming can clean each line too (**Matching → Remove music before naming**).
+- Only the naming uses the cleaned sound. Translation always hears the normal sound.
+
+### Find speakers
+
+**Find speakers** listens to the whole file and works out who speaks when: every stretch of speech gets a start and an end mark, grouped by voice into **Speaker A**, **Speaker B** and so on. It works the way Bakal finds faces and groups them.
+
+1. Open a file and press **Find speakers** (under the timeline, or on the Speakers side panel). The first time, download the speaker-finding model (about 6 MB).
+2. A bar shows the progress. An hour of video takes roughly 2 to 5 minutes on the processor; Fine scan detail takes longer.
+3. The speakers appear as lanes under the timeline and as a list on the Speakers side panel.
+
+The settings, each with its ↺ reset:
+
+- **Speakers**: **Automatic** finds out how many people talk, or pick an exact number (for example 4 members + 1 host = 5). An exact number groups much more accurately.
+- **Strictness** (Automatic only): higher keeps similar voices apart but may split one person into two speakers; lower joins them but may merge two people.
+- **Shortest**: pieces shorter than this are left out ("eh?", laughs).
+- **Fill gaps**: a silence shorter than this inside one person's speech doesn't split it.
+- **Padding**: a little extra before and after each piece so words aren't clipped.
+- **Overlaps**: where two people talk at once. **Leave out** (recommended) keeps that speech out of voiceprints; **Use** keeps it.
+- **Smallest**: speakers with less speech than this go to **Unsorted** (often laughter or noise).
+- **Scan detail**: Fast, Normal or Fine. Fine catches quick back-and-forth best but takes about twice as long as Normal.
+- **Same voice?**: speakers at least this alike get a link on the lanes.
+- **Wave badges on the video**: see below.
+
+Changing Speakers, Strictness, Shortest, Fill gaps, Padding or Smallest regroups straight away; the file is not listened to again. Changing Scan detail or isolation needs **Find speakers** again. Once you have edited the lanes, a changed setting waits for **Apply**, because applying it replaces your edits.
+
+Each speaker in the list shows its pieces and seconds of speech, and:
+
+- **▶ Play** plays its pieces one after another.
+- **Add to VoiceID** adds its speech (up to 2 minutes) to a card, or makes a **New VoiceID** from it. The lane then shows the person's name and colour.
+- **Merge into** joins it with another speaker.
+- **Sounds like Ana (78%)** appears when a speaker sounds like one of your cards, with a button to add it to that card.
+- A warning appears when some of its pieces may be someone else.
+
+### Speaker lanes
+
+Under the timeline, each speaker gets a lane with its own wave, in its colour, on the same time scale as the timeline.
+
+- **Overlaps** (two people at once) are shaded with stripes across all lanes, and both lanes show a wave there.
+- **Same voice?** links above the lanes show speakers that sound alike (`Speaker A ↔ 82% Speaker C`) with a **Merge** button.
+- **Click** a piece to hear it. **Drag** a piece's left or right edge to adjust its marks. **Right-click** a piece to play it, move it to another speaker (or a new one), add it to a VoiceID, or delete it.
+- **Click** a lane's name to select that speaker. **Click** an empty part of a lane to go there.
+- A piece with an amber outline and **!** doesn't sound like the rest of its speaker; it was probably given to the wrong one.
+- **Mouse wheel** zooms like on the timeline (with more than six lanes it scrolls the lanes instead).
+
+### Wave badges
+
+While a file plays, a small badge with a moving wave sits in the top-left corner of the video for whoever is talking: their name if they were added to a VoiceID, otherwise "Speaker B". When two people talk at once, two badges show. This helps you match a voice to the face on screen. Turn them off on the Speakers side panel.
+
+### Voice map
+
+The **Map** side panel shows every piece as a dot, coloured by speaker. Pieces that sound alike sit close together.
+
+- Two colours mixed together: probably one person split in two, or two very alike voices. Merge them, or add more clips for both.
+- A dot far from its own colour (amber ring): probably given to the wrong speaker.
+- **Click** a dot to hear it. **Drag** to draw a circle around dots; then **Move to** another speaker, **Add to VoiceID**, **Play** them, or **Clear**.
+
+### Warnings on cards
+
+- A card with a **⚠** has a clip that doesn't sound like the rest of the card. The card's clip list marks it with how alike it is. It was probably given to the wrong person: remove it.
+- The People side panel warns when two cards **sound very alike**. Add clips from other videos to both, and raise **Lead**.
+
 ### Tips for idol groups and variety shows
 
 - Make one collection per group, and one card per member.
@@ -126,11 +199,13 @@ The **Matching** side panel decides when a line gets a name and how it looks.
 - Add clips from different videos, days and moods. One long clip helps less than several short ones from different places.
 - Pick the group's collection in **Use** before you start, so members of other groups are not considered.
 - If two members keep getting mixed up, add more clips for both and raise **Lead**.
+- The quickest way to build cards: open an episode, set **Speakers** to the number of people, **Find speakers**, listen to each lane, then **Add to VoiceID** for each member.
 
 ### What VoiceID can't do
 
-- It names whole lines. When two people talk in one line (a quick back-and-forth), the line gets one name, or none.
-- Talking over each other, loud music, laughter and sound effects make matching less reliable.
+- Live, it names whole lines. When two people talk in one line (a quick back-and-forth), the line gets one name, or none. Find speakers on a file does split them.
+- Talking over each other, loud music, laughter and sound effects make matching less reliable. Voice isolation helps with music and effects; overlapping voices are found and left out, not separated.
+- Find speakers may split one person into two speakers or join two similar voices. Set the exact number of speakers when you know it, and fix the rest with Merge, Move to, and the voice map.
 - Very short lines get no name.
 - Dubbed videos give the voice actor's voice, not the person on screen.
 - It is not 100% right. Treat names as a helpful hint.
@@ -140,6 +215,7 @@ The **Matching** side panel decides when a line gets a name and how it looks.
 - VoiceID keeps only **voiceprints**: lists of numbers made from the clips. The sound itself is never saved. The file's sound is read into memory while it is open, through a temporary file in Salin's `voiceid` folder that is deleted straight away.
 - Cards and collections are saved in `voiceid\voiceid.json` in Salin's folder. The matching settings are in `settings.json`.
 - Clips can't be played back later, because their sound is not kept.
+- The cleaned voices and the speakers found are kept in memory only while the file is open. **Hear: Voices only** writes the cleaned sound to a temporary file in the `voiceid` folder so the player can play it; it is deleted when the file is closed or Salin quits (and at the next start if Salin was stopped abruptly).
 
 ## Settings
 
@@ -152,12 +228,13 @@ Salin remembers the translation mode, the manual language, every overlay option,
 - The top bar shows the speed, for example `NVIDIA CUDA · 0.2× real time`. 0.2× means one second of speech takes 0.2 seconds to translate.
 - Above 1.0× the PC can't keep up. Salin then skips the oldest waiting sound so subtitles stay close to what is playing, and says how much it skipped.
 - Whisper Medium needs an NVIDIA graphics card (CUDA) for live subtitles. On the processor alone it is usually too slow.
-- VoiceID adds very little: about 50 ms per line on the processor.
+- VoiceID adds very little: about 50 ms per line on the processor, plus about 0.2 seconds when **Remove music before naming** is on.
+- On a VoiceID file, voice isolation takes about 1 to 3 minutes per hour of video and Find speakers about 2 to 5 (Normal scan detail), on the processor.
 
 ## Privacy and files
 
-- No cloud service is used. The only downloads are the two models, each checked before use.
-- Salin's files are in its own folder: `models` (the speech and voiceprint models), `settings.json`, and `voiceid` (VoiceID cards).
+- No cloud service is used. The only downloads are the models, each checked before use: the speech model, the voiceprint model, and for VoiceID's automatic features the speaker-finding model and the two voice isolation models.
+- Salin's files are in its own folder: `models` (all the models), `settings.json`, and `voiceid` (VoiceID cards).
 - Uninstalling with `Uninstall-Salin.ps1` keeps the models, settings and VoiceID cards. Add `-RemoveModel` to remove them too.
 
 ## Troubleshooting
@@ -170,6 +247,9 @@ Salin remembers the translation mode, the manual language, every overlay option,
 - **A file won't open in VoiceID**: Salin uses mpv to read it; a file mpv can't play can't be used.
 - **Names are often wrong**: add more clips to the cards, pick one collection in **Use**, raise **Needed** or **Lead**, and check with **Test**.
 - **Names rarely appear**: lower **Needed**, lower **Shortest**, or set **When unsure** to Guess.
+- **Find speakers makes too many speakers**: set **Speakers** to the exact number, or lower **Strictness**, or raise **Smallest**.
+- **Find speakers joins two people**: raise **Strictness**, or set the exact number of speakers; then check the voice map.
+- **Voices sound robotic in Voices only**: lower **Strength**.
 
 ## How VoiceID works (for contributors)
 
@@ -180,4 +260,7 @@ Salin is open source. VoiceID is a starting point; better models and smarter mat
 - **Cards**: a card's voice is the average direction of all its voiceprints.
 - **Matching** (`src/voiceid.rs`): each finished line's speech gets one voiceprint, compared with every card in use by cosine similarity. The best card wins when it reaches **Needed** and beats the next one by **Lead**.
 - **Saved data**: `voiceid/voiceid.json` holds the cards and the model id the voiceprints were made with. Voiceprints from another model can't be compared; Salin then asks for new clips.
-- **Ideas**: separating speakers automatically (diarization) with automatic start and end marks, a voice-isolation step that removes music first, splitting lines with two speakers, warnings for clips that don't match the rest of their card, and a voice map.
+- **Voice isolation** (`src/isolation.rs`): Deezer's Spleeter 2-stems model (MIT; ONNX export by the sherpa-onnx project). Salin's 16 kHz sound is raised to 44.1 kHz in 20 s blocks (with 1 s margins), a 4096-point STFT goes through the voices and music networks, and the voices keep v² / (v² + m²) of each bin. **Strength** blends back the rest: voices + (1 − strength) × (original − voices). Resampling and the STFT are in `src/dsp.rs`.
+- **Find speakers** (`src/diarize.rs`) follows the pyannote 3 pipeline as the sherpa-onnx reference implements it: the pyannote segmentation 3.0 model (MIT) marks up to three local speakers in each 10 s window (17 ms frames, two at once for overlaps); each local speaker gets a WeSpeaker voiceprint (overlapping frames left out when there is enough clean speech); the voiceprints are grouped by average-linkage clustering on cosine distance (the merge tree is made once and cut at **Strictness** or the fixed number); the windows are stitched back frame by frame, and each speaker's frames become pieces (**Fill gaps**, **Shortest**, **Padding**, **Smallest**).
+- **Lanes and the map** (`src/speakers.rs`): every piece also gets its own voiceprint; a speaker's voice is the average of its pieces. The map places pieces by the two strongest directions of their voiceprints (principal components). "Same voice?" links compare speakers' voices; odd pieces are under 30% alike to their speaker, odd clips under 35% alike to the rest of their card, and similar cards over 70% alike.
+- **Ideas**: separating two overlapping voices from each other, splitting live lines with two speakers, running the models on the graphics card, and better models as they appear.

@@ -1,8 +1,19 @@
-# Salin 1.0.0
+# Salin 1.0.1
 
 A standalone Windows desktop app that listens to PC playback audio (YouTube, videos, anything your PC plays) and shows live English subtitles over your screen, translated locally. With VoiceID, each line can start with the name of the person speaking.
 
 **Full user guide:** [GUIDE.md](GUIDE.md), also built into the app (Guide tab). It covers every feature and grows with each new one.
+
+## 1.0.1: VoiceID finds the speakers for you
+
+- **Find speakers**: listens to a whole file and works out who speaks when. Every stretch of speech gets start and end marks, grouped by voice (Speaker A, B, …), like Bakal finds and groups faces. Settings (Bakal controls with ↺): number of speakers (Automatic or exact), Strictness, Shortest piece, Fill gaps, Padding, Overlaps (leave out / use), Smallest speaker, Scan detail (Fast / Normal / Fine), "Same voice?" level. The grouping settings apply straight away without listening again. Models: pyannote segmentation 3.0 (MIT, about 6 MB) plus the WeSpeaker voiceprint model.
+- **Voice isolation**: removes music, laughter and sound effects before finding speakers, making clips, Test and (optionally) live naming. Strength slider and a **Hear: Original / Voices only** switch in the player. Model: Deezer Spleeter 2-stems (MIT, two files, about 79 MB).
+- **Speaker lanes** under the timeline: one lane per speaker with its own wave, striped overlaps where two people talk at once, "same voice?" links with **Merge**. Click a piece to hear it, drag its edges, right-click to move it, add it to a VoiceID or delete it.
+- **Speakers list** (Speakers side panel): play a speaker's pieces, **Add to VoiceID** (or New VoiceID), Merge into, and "Sounds like Ana (78%)" hints for your cards.
+- **Wave badges** on the video for whoever is talking (two during overlaps).
+- **Voice map** (Map side panel): every piece as a dot, coloured by speaker; alike voices sit close together. Circle dots to move them or add them to a VoiceID.
+- **Warnings**: a clip that doesn't sound like the rest of its card (⚠ on the card and the clip), cards that sound very alike, and pieces that may belong to someone else (amber on the lanes and the map).
+- All of it runs on the CPU. On this laptop: a 4:44 video's voices were cleaned in 6.3 s and its speakers found in 10.5 s; changing the number of speakers regrouped it in 5 ms.
 
 ## 1.0.0: VoiceID and the Guide
 

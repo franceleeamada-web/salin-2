@@ -1,5 +1,7 @@
 use crate::events::{TranscriptEntry, TranslationMode, UiEvent};
 use crate::voiceid::{Matcher, SpeakerLabel};
+use crate::isolation::{self, VoiceIsolator};
+use crate::model;
 use crate::voiceprint::{self, VoiceprintModel};
 use anyhow::{Context, Result};
 use std::collections::VecDeque;
@@ -209,6 +211,9 @@ pub struct VoiceSetup {
     pub model_path: PathBuf,
     /// The cards and settings in use; the window replaces it when they change.
     pub matcher: Arc<RwLock<Matcher>>,
+    /// [Claude] 1.0.1: the voice isolation model files (voices, music). Used
+    /// when "Remove music before naming" is on and both are installed.
+    pub isolation: (PathBuf, PathBuf),
 }
 
 /// Names the speaker of one finished phrase. The voiceprint model loads the
@@ -218,6 +223,9 @@ struct SpeakerNamer {
     setup: Option<VoiceSetup>,
     model: Option<VoiceprintModel>,
     reported: Option<String>,
+    /// [Claude] 1.0.1: loaded the first time a line is cleaned.
+    isolator: Option<VoiceIsolator>,
+    isolation_failed: bool,
 }
 
 impl SpeakerNamer {
@@ -225,12 +233,39 @@ impl SpeakerNamer {
         let setup = self.setup.as_ref()?;
         let matcher = setup.matcher.clone();
         let model_path = setup.model_path.clone();
-        let min_speech = {
+        let (min_speech, clean, strength) = {
             let matcher = matcher.read().ok()?;
             if !matcher.is_active() {
                 return None;
             }
-            matcher.settings.min_speech
+            (matcher.settings.min_speech, matcher.settings.clean_live, matcher.settings.find.strength)
+        };
+        // [Claude] 1.0.1: music and background sound removed first.
+        let (vocals, music) = setup.isolation.clone();
+        let cleaned;
+        let samples = if clean && !self.isolation_failed && model::file_is_ready(&model::ISOLATION_VOCALS, &vocals) && model::file_is_ready(&model::ISOLATION_MUSIC, &music) {
+            if self.isolator.is_none() {
+                match VoiceIsolator::load(&vocals, &music) {
+                    Ok(isolator) => self.isolator = Some(isolator),
+                    Err(error) => {
+                        self.isolation_failed = true;
+                        self.report(format!("VoiceID could not clean the voices, so lines are compared as they are: {error}"), events);
+                    }
+                }
+            }
+            match self.isolator.as_mut().map(|isolator| isolator.block(samples)) {
+                Some(Ok(voices)) => {
+                    cleaned = isolation::blend(samples, &voices, strength);
+                    &cleaned[..]
+                }
+                Some(Err(error)) => {
+                    self.report(format!("VoiceID could not clean this line's voice: {error}"), events);
+                    samples
+                }
+                None => samples,
+            }
+        } else {
+            samples
         };
         let speech = voiceprint::speech_only(samples);
         if voiceprint::seconds(speech.len()) < min_speech.max(voiceprint::MIN_SPEECH_SECONDS) {
@@ -272,7 +307,7 @@ pub fn run_translation_worker(
     stop: Arc<AtomicBool>,
     voice: Option<VoiceSetup>,
 ) -> Result<()> {
-    let mut namer = SpeakerNamer { setup: voice, model: None, reported: None };
+    let mut namer = SpeakerNamer { setup: voice, model: None, reported: None, isolator: None, isolation_failed: false };
     let _ = events.send(UiEvent::Status("Loading Whisper Medium".to_owned()));
     let use_gpu = cfg!(feature = "cuda");
     let mut context_parameters = WhisperContextParameters::default();

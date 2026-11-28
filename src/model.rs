@@ -15,7 +15,7 @@ pub struct ModelFile {
     pub size_label: &'static str,
     url: &'static str,
     sha256: &'static str,
-    min_bytes: u64,
+    pub min_bytes: u64,
 }
 
 pub const WHISPER: ModelFile = ModelFile {
@@ -36,6 +36,37 @@ pub const VOICEPRINT: ModelFile = ModelFile {
     url: "https://huggingface.co/Wespeaker/wespeaker-voxceleb-resnet34-LM/resolve/f0c48c298fd835726c27956a5d617bad7115627e/voxceleb_resnet34_LM.onnx",
     sha256: "7bb2f06e9df17cdf1ef14ee8a15ab08ed28e8d0ef5054ee135741560df2ec068",
     min_bytes: 26_000_000,
+};
+
+/// [Claude] 1.0.1: Find speakers' segmentation model (pyannote segmentation
+/// 3.0, MIT, as ONNX by the sherpa-onnx project), pinned to one revision.
+pub const SEGMENTATION: ModelFile = ModelFile {
+    file: "pyannote-segmentation-3.0.onnx",
+    name: "speaker-finding model",
+    size_label: "about 6 MB",
+    url: "https://huggingface.co/csukuangfj/sherpa-onnx-pyannote-segmentation-3-0/resolve/9403a6902bb58e3d5ae8c7e77c3422de279db2e0/model.onnx",
+    sha256: "220ad67ca923bef2fa91f2390c786097bf305bceb5e261d4af67b38e938e1079",
+    min_bytes: 5_900_000,
+};
+
+/// [Claude] 1.0.1: voice isolation (Deezer Spleeter 2-stems, MIT, as ONNX by
+/// the sherpa-onnx project): the voices half and the music half.
+pub const ISOLATION_VOCALS: ModelFile = ModelFile {
+    file: "spleeter-2stems-vocals.onnx",
+    name: "voice isolation model (voices)",
+    size_label: "about 39 MB",
+    url: "https://huggingface.co/csukuangfj/sherpa-onnx-spleeter-2stems/resolve/7001ba316a615cacddb3f9ef3ec416661a277e26/vocals.onnx",
+    sha256: "bdc16ab6bf6117ddd4842c19e80e40e2be188fc555295064d424616b0224ac97",
+    min_bytes: 39_000_000,
+};
+
+pub const ISOLATION_MUSIC: ModelFile = ModelFile {
+    file: "spleeter-2stems-accompaniment.onnx",
+    name: "voice isolation model (music)",
+    size_label: "about 39 MB",
+    url: "https://huggingface.co/csukuangfj/sherpa-onnx-spleeter-2stems/resolve/7001ba316a615cacddb3f9ef3ec416661a277e26/accompaniment.onnx",
+    sha256: "671ace17acd3720674a2bc14de32ac6292453dec20d9eb0ba4255d4ad8e3d8c0",
+    min_bytes: 39_000_000,
 };
 
 pub const MODEL_FILE: &str = WHISPER.file;
@@ -90,6 +121,36 @@ pub fn start_voiceprint_download(destination: PathBuf, events: Sender<UiEvent>, 
             });
         })
         .expect("could not start the voiceprint model download thread")
+}
+
+/// [Claude] 1.0.1: downloads one or more model files in turn in the
+/// background (Find speakers and voice isolation). progress gets the bytes so
+/// far and the total of all files; done gets the result.
+pub fn start_models_download(
+    models: Vec<&'static ModelFile>,
+    folder: PathBuf,
+    cancel: Arc<AtomicBool>,
+    mut progress: impl FnMut(u64, u64) + Send + 'static,
+    done: impl FnOnce(Result<(), String>) + Send + 'static,
+) -> std::io::Result<JoinHandle<()>> {
+    thread::Builder::new().name("salin-voiceid-models-download".to_owned()).spawn(move || {
+        let total: u64 = models.iter().map(|m| m.min_bytes).sum();
+        let mut before = 0_u64;
+        for model in models {
+            let destination = folder.join(model.file);
+            if file_is_ready(model, &destination) {
+                before += model.min_bytes;
+                continue;
+            }
+            let result = download_file(model, &destination, &cancel, &mut |downloaded, _| progress(before + downloaded, total.max(before + downloaded)));
+            if let Err(error) = result {
+                done(Err(format!("{}: {error:#}", model.name)));
+                return;
+            }
+            before += model.min_bytes;
+        }
+        done(Ok(()));
+    })
 }
 
 fn download_file(model: &ModelFile, destination: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(u64, Option<u64>)) -> Result<()> {

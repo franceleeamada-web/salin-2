@@ -883,6 +883,24 @@ impl VideoPlayer {
     }
 
     /// [Claude] 1.0.0: player volume, 0–100.
+    /// [Claude] 1.0.1 (Salin): VoiceID's "Hear: Voices only". Adds a sound
+    /// file as an extra sound track and plays it in place of the clip's own
+    /// sound. Returns the clip's own track and the added one.
+    pub fn add_sound_track(&mut self, path: &Path) -> Result<(i64, i64), String> {
+        let original = self.get_integer("aid").unwrap_or(1);
+        self.run_command(&["audio-add", &path.to_string_lossy(), "select"])?;
+        let added = self.get_integer("aid").filter(|id| *id != original).unwrap_or(original + 1);
+        Ok((original, added))
+    }
+
+    pub fn select_sound_track(&self, id: i64) -> Result<(), String> {
+        self.run_command(&["set", "aid", &id.to_string()])
+    }
+
+    pub fn remove_sound_track(&self, id: i64) -> Result<(), String> {
+        self.run_command(&["audio-remove", &id.to_string()])
+    }
+
     pub fn set_volume(&self, volume: f64) -> Result<(), String> {
         if self.handle.is_null() {
             return Err("The player is not running.".to_owned());

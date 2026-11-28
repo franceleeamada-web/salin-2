@@ -6,9 +6,10 @@
 
 use crate::controls;
 use crate::engine::PhraseSplitter;
+use crate::speakers::{self, SpeakerFinder};
 use crate::theme;
 use crate::video_player::{self, VideoPlayer};
-use crate::voiceid::{self, Card, LabelStyle, MatchSettings, Matcher, Quality, Store, WhenUnsure};
+use crate::voiceid::{self, Card, FindSettings, LabelStyle, MatchSettings, Matcher, Quality, Store, WhenUnsure};
 use crate::voiceprint::{self, VoiceprintModel, SAMPLE_RATE};
 use eframe::egui::{self, Align, Align2, Color32, FontId, Key, Layout, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use std::collections::VecDeque;
@@ -61,6 +62,10 @@ enum Job {
 enum Side {
     People,
     Matching,
+    /// [Claude] 1.0.1: voice isolation, Find speakers and the speakers found.
+    Speakers,
+    /// [Claude] 1.0.1: the voice map.
+    Map,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -106,16 +111,24 @@ pub struct VoiceIdPage {
     volume: f32,
     muted: bool,
     pub message: Option<(String, Color32)>,
+    /// [Claude] 1.0.1: Find speakers, voice isolation, lanes, badges, map.
+    pub finder: SpeakerFinder,
+    /// Parts still to play after the current one (a speaker's pieces).
+    play_queue: VecDeque<(f64, f64)>,
 }
 
 impl VoiceIdPage {
     pub fn new(app_dir: PathBuf, model_path: PathBuf) -> Self {
         let (jobs_tx, jobs_rx) = mpsc::channel();
+        let model = Arc::new(Mutex::new(None));
+        let finder = SpeakerFinder::new(app_dir.clone(), model.clone(), model_path.clone());
         Self {
             player: VideoPlayer::default(),
             app_dir,
             model_path,
-            model: Arc::new(Mutex::new(None)),
+            model,
+            finder,
+            play_queue: VecDeque::new(),
             jobs_tx,
             jobs_rx,
             cancel_decode: Arc::new(AtomicBool::new(false)),
@@ -160,7 +173,7 @@ impl VoiceIdPage {
     }
 
     /// Takes finished background work. Returns true when the cards changed.
-    fn poll_jobs(&mut self, store: &mut Store) -> bool {
+    fn poll_jobs(&mut self, store: &mut Store, settings: &MatchSettings) -> bool {
         let mut changed = false;
         while let Ok(job) = self.jobs_rx.try_recv() {
             match job {
@@ -172,7 +185,9 @@ impl VoiceIdPage {
                             self.view_start = 0.0;
                             self.view_len = media.duration.max(1.0);
                             self.note(format!("Opened {} ({}).", media.name, clock(media.duration)));
+                            let samples = media.samples.clone();
                             self.media = Some(media);
+                            self.finder.media_opened(samples, &settings.find);
                             let open = self.player.open_video(&path);
                             self.player_result(open);
                             self.apply_volume();
@@ -249,6 +264,8 @@ impl VoiceIdPage {
         self.cancel_decode.store(true, Ordering::Relaxed);
         self.cancel_decode = Arc::new(AtomicBool::new(false));
         self.player.stop();
+        self.finder.media_closed();
+        self.play_queue.clear();
         self.media = None;
         self.test_lines.clear();
         self.added.clear();
@@ -291,16 +308,17 @@ impl VoiceIdPage {
         (end - start >= 0.05).then_some((start, end))
     }
 
-    fn selection_samples(&self) -> Option<(f64, f64, Vec<f32>)> {
+    /// The marked part's sound (voices cleaned when isolation is on and ready).
+    fn selection_samples(&self, find: &FindSettings) -> Option<(f64, f64, Vec<f32>)> {
         let media = self.media.as_ref()?;
         let (start, end) = self.selection()?;
         let from = ((start * SAMPLE_RATE as f64) as usize).min(media.samples.len());
         let to = ((end * SAMPLE_RATE as f64) as usize).min(media.samples.len());
-        Some((start, end, media.samples[from..to].to_vec()))
+        Some((start, end, self.finder.sound_range(&media.samples, from, to, find).0))
     }
 
-    fn add_selection_to(&mut self, card: u64) {
-        let Some((start, end, samples)) = self.selection_samples() else {
+    fn add_selection_to(&mut self, card: u64, find: &FindSettings) {
+        let Some((start, end, samples)) = self.selection_samples(find) else {
             self.problem("Mark the part where only this person talks first (drag on the timeline, or use I and O).");
             return;
         };
@@ -319,9 +337,9 @@ impl VoiceIdPage {
         }
     }
 
-    fn start_test(&mut self) {
+    fn start_test(&mut self, find: &FindSettings) {
         let Some(media) = self.media.as_ref() else { return };
-        let samples = media.samples.clone();
+        let samples = self.finder.full_sound(&media.samples, find);
         self.testing = Some(0.0);
         self.test_lines.clear();
         let jobs = self.jobs_tx.clone();
@@ -407,15 +425,101 @@ impl VoiceIdPage {
     }
 
     fn play_range(&mut self, start: f64, end: f64) {
+        self.play_queue.clear();
         let result = self.player.seek_absolute(start).and_then(|_| self.player.play());
         self.player_result(result);
         self.play_until = Some(end);
     }
 
+    /// [Claude] 1.0.1: wheel over the timeline or the lanes: zoom around the
+    /// pointer, or scroll with Shift (or a sideways wheel).
+    fn wheel(&mut self, x: f32, left: f32, width: f32, scroll: Vec2, shift: bool, ctrl: bool) {
+        let Some(duration) = self.media.as_ref().map(|m| m.duration.max(0.1)) else { return };
+        let wheel = if scroll.y != 0.0 { scroll.y } else { scroll.x };
+        if wheel == 0.0 || width < 2.0 {
+            return;
+        }
+        if shift || scroll.x != 0.0 && scroll.y == 0.0 {
+            self.view_start = (self.view_start - wheel as f64 / width as f64 * self.view_len).clamp(0.0, (duration - self.view_len).max(0.0));
+        } else if !ctrl {
+            let ratio = ((x - left) / width).clamp(0.0, 1.0) as f64;
+            let anchor = self.view_start + ratio * self.view_len;
+            let factor = if wheel > 0.0 { 0.8 } else { 1.25 };
+            let new_len = (self.view_len * factor).clamp(1.0_f64.min(duration), duration);
+            self.view_len = new_len;
+            self.view_start = (anchor - ratio * new_len).clamp(0.0, (duration - new_len).max(0.0));
+        }
+    }
+
+    /// [Claude] 1.0.1: carries out what the speaker finder asked for.
+    /// Returns true when the cards changed.
+    fn act(&mut self, actions: Vec<speakers::Action>, store: &mut Store, ctx: &egui::Context) -> bool {
+        use speakers::Action;
+        let mut changed = false;
+        for action in actions {
+            match action {
+                Action::Play(start, end) => self.play_range(start, end),
+                Action::PlayAll(mut ranges) => {
+                    if !ranges.is_empty() {
+                        let (start, end) = ranges.remove(0);
+                        self.play_range(start, end);
+                        self.play_queue = ranges.into();
+                    }
+                }
+                Action::Seek(t) => {
+                    let r = self.player.seek_absolute(t);
+                    self.player_result(r);
+                }
+                Action::Wheel { x, left, width, scroll } => {
+                    let (shift, ctrl) = ctx.input(|i| (i.modifiers.shift, i.modifiers.ctrl));
+                    self.wheel(x, left, width, scroll, shift, ctrl);
+                }
+                Action::HearVoices(path) => match self.player.add_sound_track(&path) {
+                    Ok(tracks) => self.finder.preview_added(tracks),
+                    Err(error) => self.problem(format!("Could not play the voices-only sound: {error}")),
+                },
+                Action::SelectTrack(id) => {
+                    let r = self.player.select_sound_track(id);
+                    self.player_result(r);
+                }
+                Action::RemoveTrack(id) => {
+                    let r = self.player.remove_sound_track(id);
+                    self.player_result(r);
+                }
+                Action::NewCard(id) => {
+                    if let Some(card) = store.card_mut(id) {
+                        card.collection = self.filter.flatten();
+                    }
+                    self.selected_card = Some(id);
+                    self.assign_to = Some(id);
+                    self.focus_name = true;
+                    changed = true;
+                }
+                Action::ClipAdded { card, ranges } => {
+                    for (start, end) in ranges {
+                        self.added.push(AddedClip { start, end, card });
+                    }
+                }
+                Action::Changed => changed = true,
+                Action::Note(text) => self.note(text),
+                Action::Problem(text) => self.problem(text),
+            }
+        }
+        changed
+    }
+
+    /// [Claude] 1.0.1: deletes VoiceID's temporary files (call after the
+    /// player has shut down).
+    pub fn cleanup(&mut self) {
+        self.finder.delete_preview();
+    }
+
     /// Draws the page. Returns true when the cards changed (save them).
     pub fn show(&mut self, ui: &mut egui::Ui, store: &mut Store, settings: &mut MatchSettings, model_ready: bool, download: &mut dyn FnMut(&mut egui::Ui)) -> bool {
-        let mut changed = self.poll_jobs(store);
+        let mut changed = self.poll_jobs(store, settings);
         let ctx = ui.ctx().clone();
+        let finder_actions = self.finder.poll(store, &settings.find);
+        changed |= self.act(finder_actions, store, &ctx);
         self.shortcuts(&ctx);
         for (text, kind) in self.player.take_console_notes() {
             if kind >= 2 {
@@ -425,12 +529,19 @@ impl VoiceIdPage {
         if let Some(until) = self.play_until {
             if self.player.is_paused() {
                 self.play_until = None;
+                self.play_queue.clear();
             } else if self.player.playback_info().0 >= until {
-                let _ = self.player.pause();
-                self.play_until = None;
+                if let Some((start, end)) = self.play_queue.pop_front() {
+                    let r = self.player.seek_absolute(start);
+                    self.player_result(r);
+                    self.play_until = Some(end);
+                } else {
+                    let _ = self.player.pause();
+                    self.play_until = None;
+                }
             }
         }
-        if self.decoding.is_some() || self.testing.is_some() || self.clip_busy {
+        if self.decoding.is_some() || self.testing.is_some() || self.clip_busy || self.finder.is_busy() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
 
@@ -442,7 +553,7 @@ impl VoiceIdPage {
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 2.0;
-                    for (side, name) in [(Side::People, "People"), (Side::Matching, "Matching")] {
+                    for (side, name) in [(Side::People, "People"), (Side::Speakers, "Speakers"), (Side::Map, "Map"), (Side::Matching, "Matching")] {
                         if ui.selectable_label(self.side == side, name).clicked() {
                             self.side = side;
                         }
@@ -460,25 +571,39 @@ impl VoiceIdPage {
                     }
                     match self.side {
                         Side::People => changed |= self.people(ui, store, model_ready),
-                        Side::Matching => matching_settings(ui, store, settings),
+                        Side::Matching => matching_settings(ui, store, settings, self.finder.isolation_ready()),
+                        Side::Speakers => {
+                            let actions = self.finder.side(ui, store, &mut settings.find, model_ready);
+                            changed |= self.act(actions, store, &ctx);
+                        }
+                        Side::Map => {
+                            let actions = self.finder.map(ui, store, &settings.find);
+                            changed |= self.act(actions, store, &ctx);
+                        }
                     }
                 });
             });
 
         egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::panel_fill())).show_inside(ui, |ui| {
-            self.player_area(ui, store, settings, model_ready);
+            changed |= self.player_area(ui, store, settings, model_ready);
         });
         changed
     }
 
-    fn player_area(&mut self, ui: &mut egui::Ui, store: &mut Store, settings: &MatchSettings, model_ready: bool) {
+    fn player_area(&mut self, ui: &mut egui::Ui, store: &mut Store, settings: &MatchSettings, model_ready: bool) -> bool {
+        let mut changed = false;
         let width = ui.available_width();
         let test_height = if self.test_lines.is_empty() && self.testing.is_none() { 0.0 } else { 150.0 };
-        let video_height = (ui.available_height() - 250.0 - test_height).min(width * 9.0 / 16.0).max(120.0);
+        let lanes_height = self.finder.lanes_height();
+        let video_height = (ui.available_height() - 250.0 - test_height - lanes_height).min(width * 9.0 / 16.0).max(120.0);
         let (video_rect, _) = ui.allocate_exact_size(Vec2::new(width, video_height), Sense::hover());
         video_player::render_video_canvas_at(ui, &mut self.player, video_rect);
         if self.player.is_active() && self.player.display_size().is_none() {
             ui.painter().text(video_rect.center(), Align2::CENTER_CENTER, "Sound only", FontId::proportional(14.0), theme::muted());
+        }
+        if settings.find.badges && self.player.is_active() {
+            let now = self.player.playback_info().0;
+            self.finder.badges(ui, video_rect, now, store, &settings.find);
         }
         if let Some(progress) = self.decoding {
             let card = Rect::from_center_size(video_rect.center(), Vec2::new(260.0, 54.0));
@@ -492,8 +617,16 @@ impl VoiceIdPage {
         self.transport(ui);
         ui.add_space(2.0);
         self.timeline(ui, store, settings);
+        if lanes_height > 0.0 && self.media.is_some() {
+            ui.add_space(2.0);
+            let view = speakers::View { left: ui.min_rect().left(), width: ui.available_width(), start: self.view_start, len: self.view_len };
+            let now = self.player.playback_info().0;
+            let ctx = ui.ctx().clone();
+            let actions = self.finder.lanes(ui, view, now, store, &settings.find);
+            changed |= self.act(actions, store, &ctx);
+        }
         ui.add_space(4.0);
-        self.selection_row(ui, store, model_ready);
+        changed |= self.selection_row(ui, store, model_ready, settings);
         if let Some((text, color)) = &self.message {
             ui.label(RichText::new(text).size(11.0).color(*color));
         }
@@ -501,6 +634,7 @@ impl VoiceIdPage {
             controls::section_divider(ui);
             self.test_panel(ui, store, settings);
         }
+        changed
     }
 
     fn transport(&mut self, ui: &mut egui::Ui) {
@@ -683,19 +817,7 @@ impl VoiceIdPage {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
             let (scroll, shift, ctrl) = ui.input(|i| (i.raw_scroll_delta, i.modifiers.shift, i.modifiers.ctrl));
-            let wheel = if scroll.y != 0.0 { scroll.y } else { scroll.x };
-            if wheel != 0.0 {
-                if shift || scroll.x != 0.0 && scroll.y == 0.0 {
-                    self.view_start = (self.view_start - wheel as f64 / rect.width() as f64 * self.view_len).clamp(0.0, (duration - self.view_len).max(0.0));
-                } else if !ctrl {
-                    let anchor = t_of(pos.x);
-                    let factor = if wheel > 0.0 { 0.8 } else { 1.25 };
-                    let new_len = (self.view_len * factor).clamp(1.0_f64.min(duration), duration);
-                    let ratio = ((pos.x - rect.left()) / rect.width()) as f64;
-                    self.view_len = new_len;
-                    self.view_start = (anchor - ratio * new_len).clamp(0.0, (duration - new_len).max(0.0));
-                }
-            }
+            self.wheel(pos.x, rect.left(), rect.width(), scroll, shift, ctrl);
         }
         if response.drag_started() {
             // Where the button went down, not where the drag was noticed.
@@ -747,7 +869,8 @@ impl VoiceIdPage {
         response.on_hover_text("Click: go there · Drag: mark a part · Drag I/O: adjust · Wheel: zoom · Shift+wheel or middle-drag: scroll");
     }
 
-    fn selection_row(&mut self, ui: &mut egui::Ui, store: &mut Store, model_ready: bool) {
+    fn selection_row(&mut self, ui: &mut egui::Ui, store: &mut Store, model_ready: bool, settings: &MatchSettings) -> bool {
+        let mut changed = false;
         let active = self.media.is_some();
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
@@ -781,7 +904,16 @@ impl VoiceIdPage {
                 let can_test = active && model_ready && has_voices && self.testing.is_none();
                 let hint = if !has_voices { "Add clips to at least one VoiceID first" } else { "Run the whole file through VoiceID and show who each line would be given to" };
                 if ui.add_enabled(can_test, egui::Button::new("Test")).on_hover_text(hint).on_disabled_hover_text(hint).clicked() {
-                    self.start_test();
+                    self.start_test(&settings.find);
+                }
+                // [Claude] 1.0.1: Find speakers (its settings are on the Speakers side).
+                let can_find = active && model_ready;
+                let find_hint = if !model_ready { "Download the voiceprint model first" } else { "Find who speaks when in the whole file, with start and end marks (settings: Speakers side panel)" };
+                if ui.add_enabled(can_find, egui::Button::new("Find speakers")).on_hover_text(find_hint).on_disabled_hover_text(find_hint).clicked() {
+                    self.side = Side::Speakers;
+                    let actions = self.finder.start_find(&settings.find);
+                    let ctx = ui.ctx().clone();
+                    changed |= self.act(actions, store, &ctx);
                 }
             });
         });
@@ -813,7 +945,7 @@ impl VoiceIdPage {
                 });
             if ui.add_enabled(ready && self.assign_to.is_some(), egui::Button::new(RichText::new("Add clip").strong())).on_hover_text("Make voiceprints from the marked part and add them to this VoiceID").clicked() {
                 if let Some(card) = self.assign_to {
-                    self.add_selection_to(card);
+                    self.add_selection_to(card, &settings.find);
                 }
             }
             ui.separator();
@@ -825,7 +957,7 @@ impl VoiceIdPage {
                 self.side = Side::People;
                 self.focus_name = true;
                 self.new_card = Some(id);
-                self.add_selection_to(id);
+                self.add_selection_to(id, &settings.find);
             }
             if self.clip_busy {
                 ui.spinner();
@@ -834,6 +966,7 @@ impl VoiceIdPage {
         if !model_ready && active {
             ui.label(RichText::new("Download the voiceprint model (People side panel) to add clips.").size(10.0).color(WARN));
         }
+        changed
     }
 
     fn test_panel(&mut self, ui: &mut egui::Ui, store: &Store, settings: &MatchSettings) {
@@ -957,6 +1090,11 @@ impl VoiceIdPage {
                 "No VoiceIDs in this collection."
             }).size(11.0).color(theme::muted()));
         }
+        // [Claude] 1.0.1: cards that sound very alike.
+        for (a, b, score) in voiceid::similar_cards(store).into_iter().take(3) {
+            let (Some(a), Some(b)) = (store.card(a), store.card(b)) else { continue };
+            ui.label(RichText::new(format!("⚠ {} and {} sound very alike ({:.0}%). Add clips from other videos to both, and raise Lead (Matching).", a.name, b.name, score * 100.0)).size(10.0).color(WARN));
+        }
         let columns = 2;
         let gap = 6.0;
         let card_width = ((ui.available_width() - gap) / columns as f32).floor();
@@ -1032,10 +1170,19 @@ impl VoiceIdPage {
         }
         if !card.clips.is_empty() {
             controls::section_title(ui, "Clips");
+            // [Claude] 1.0.1: clips that don't sound like the rest of the card.
+            let odd = voiceid::odd_clips(card);
+            if !odd.is_empty() {
+                ui.label(RichText::new("⚠ A clip marked below doesn't sound like the rest of this card. It was probably given to the wrong person: remove it, or add more clips so the card is sure.").size(10.0).color(WARN));
+            }
             let mut remove = None;
             for (index, clip) in card.clips.iter().enumerate() {
+                let odd_score = odd.iter().find(|(i, _)| *i == index).map(|(_, s)| *s);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("Clip {} · {:.1} s · {}", index + 1, clip.speech_seconds, added_label(clip.added))).size(11.0));
+                    if let Some(score) = odd_score {
+                        ui.label(RichText::new(format!("⚠ {:.0}% like the rest", score * 100.0)).size(10.0).color(WARN)).on_hover_text("This clip's voice is far from the card's other clips.");
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.small_button("×").on_hover_text("Remove this clip").clicked() {
                             remove = Some(index);
@@ -1071,7 +1218,7 @@ impl VoiceIdPage {
 }
 
 /// The Matching side: when a line gets a name and how it looks.
-fn matching_settings(ui: &mut egui::Ui, store: &Store, s: &mut MatchSettings) {
+fn matching_settings(ui: &mut egui::Ui, store: &Store, s: &mut MatchSettings, isolation_ready: bool) {
     let d = MatchSettings::default();
     controls::section_title(ui, "Live names");
     ui.checkbox(&mut s.enabled, "Name who is speaking").on_hover_text("Adds the VoiceID name to each translated line.");
@@ -1088,6 +1235,11 @@ fn matching_settings(ui: &mut egui::Ui, store: &Store, s: &mut MatchSettings) {
     ];
     controls::dropdown_row(ui, "salin_match_style", "Show as", "Name: \"Ana: text\". Colour: the line in Ana's colour.", &mut s.style, &styles);
     ui.checkbox(&mut s.show_percent, "Show how sure (%)").on_hover_text("Adds the match percentage, handy while tuning.");
+    // [Claude] 1.0.1: voice isolation for live lines.
+    ui.checkbox(&mut s.clean_live, "Remove music before naming").on_hover_text("Cleans each translated line's sound (music, laughter, effects) before comparing its voice, with the Strength from the Speakers side. Only the naming uses it; the translation hears the normal sound. Adds about 0.2 s per line.");
+    if s.clean_live && !isolation_ready {
+        ui.label(RichText::new("Needs the voice isolation models (download them on the Speakers side). Until then lines are compared as they are.").size(10.0).color(WARN));
+    }
     controls::section_divider(ui);
     controls::section_title(ui, "Matching");
     let mut confidence = s.confidence * 100.0;
@@ -1146,6 +1298,10 @@ fn paint_card(ui: &mut egui::Ui, card: &Card, number: usize, width: f32, selecte
         Quality::Good => GOOD,
     };
     painter.rect_filled(Rect::from_min_size(meter.min, Vec2::new(meter.width() * (seconds / voiceid::GOOD_SECONDS).clamp(0.0, 1.0), meter.height())), 0.0, fill);
+    // [Claude] 1.0.1: a clip that doesn't sound like the rest.
+    if !voiceid::odd_clips(card).is_empty() {
+        painter.text(Pos2::new(rect.right() - 6.0, rect.top() + 12.0), Align2::RIGHT_CENTER, "⚠", FontId::proportional(11.0), WARN);
+    }
     // Bakal's card frame: selected bright blue 2 px, otherwise grey.
     let (stroke_width, stroke_color) = if selected { (2.0_f32, SELECTED) } else { (1.0_f32, Color32::from_gray(60)) };
     painter.rect_stroke(rect, 0.0, Stroke::new(stroke_width, stroke_color));
@@ -1205,6 +1361,76 @@ fn nice_step(wanted: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The whole VoiceID page, off screen, with a file open, speakers found
+    /// and cards with an odd clip: every side tab at several window sizes.
+    #[test]
+    fn page_draws_every_side_headless() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let dir = std::env::temp_dir().join(format!("salin-page-test-{}", std::process::id()));
+        let mut page = VoiceIdPage::new(dir.clone(), dir.join("models").join("none.onnx"));
+        let samples: Vec<f32> = (0..SAMPLE_RATE * 30).map(|i| 0.3 * ((i as f32) * 0.03).sin() * (((i / 8000) % 3) as f32 / 2.0)).collect();
+        let peaks = samples
+            .chunks(PEAK_SAMPLES)
+            .map(|chunk| {
+                let (lo, hi, sq) = chunk.iter().fold((0.0_f32, 0.0_f32, 0.0_f32), |(lo, hi, sq), s| (lo.min(*s), hi.max(*s), sq + s * s));
+                (lo, hi, (sq / chunk.len().max(1) as f32).sqrt())
+            })
+            .collect();
+        let samples = Arc::new(samples);
+        page.media = Some(Media { name: "test.wav".to_owned(), samples: samples.clone(), peaks, duration: 30.0 });
+        page.view_len = 30.0;
+        let mut settings = MatchSettings::default();
+        settings.find.isolate = false;
+        page.finder.media_opened(samples, &settings.find);
+        let print = |d: usize| {
+            let mut v = vec![0.0_f32; voiceprint::EMBEDDING_SIZE];
+            v[d] = 1.0;
+            v
+        };
+        page.finder.groups = vec![
+            speakers::Group { id: 1, label: "Speaker A".into(), color: [100, 181, 246], centroid: print(0), card: None },
+            speakers::Group { id: 2, label: "Speaker B".into(), color: [255, 183, 77], centroid: print(0), card: None },
+            speakers::Group { id: 0, label: "Unsorted".into(), color: [130, 136, 148], centroid: Vec::new(), card: None },
+        ];
+        page.finder.pieces = (0..12)
+            .map(|i| speakers::Piece { id: i + 1, start: i as f64 * 2.4, end: i as f64 * 2.4 + 2.0, group: [1, 2, 1, 0][i as usize % 4], print: Some(print(i as usize % 3)) })
+            .collect();
+        page.finder.overlaps = vec![(4.5, 5.5)];
+        let mut store = Store::default();
+        let a = store.add_card(Some("Ana".to_owned()), None);
+        store.add_clip(a, vec![print(0)], 12.0);
+        store.add_clip(a, vec![print(0)], 12.0);
+        store.add_clip(a, vec![print(5)], 3.0);
+        let b = store.add_card(Some("Bea".to_owned()), None);
+        store.add_clip(b, vec![print(0)], 8.0);
+        page.finder.groups[0].card = Some(a);
+        page.selected_card = Some(a);
+        page.test_lines = vec![TestLine { start: 1.0, end: 3.0, speech: 1.8, print: Some(print(0)) }, TestLine { start: 4.0, end: 4.3, speech: 0.2, print: None }];
+        let mut time = 0.0;
+        for side in [Side::People, Side::Speakers, Side::Map, Side::Matching] {
+            page.side = side;
+            for size in [Vec2::new(1240.0, 820.0), Vec2::new(900.0, 560.0), Vec2::new(1920.0, 1080.0), Vec2::new(300.0, 200.0)] {
+                for _ in 0..3 {
+                    time += 0.05;
+                    let input = egui::RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, size)),
+                        time: Some(time),
+                        events: vec![egui::Event::PointerMoved(Pos2::new(size.x * 0.4, size.y * 0.75))],
+                        ..Default::default()
+                    };
+                    let _ = ctx.run(input, |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            page.show(ui, &mut store, &mut settings, true, &mut |_ui| {});
+                        });
+                    });
+                }
+            }
+        }
+        page.cleanup();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn clocks_and_steps() {

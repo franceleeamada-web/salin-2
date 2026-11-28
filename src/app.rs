@@ -405,6 +405,7 @@ impl SalinApp {
         let voice = self.voice_model_ready.then(|| engine::VoiceSetup {
             model_path: self.voice_model_path.clone(),
             matcher: self.matcher.clone(),
+            isolation: crate::speakers::SpeakerFinder::isolation_paths(self.voice_model_path.parent().unwrap_or(std::path::Path::new("models"))),
         });
         match thread::Builder::new()
             .name("salin-whisper-worker".to_owned())
@@ -838,6 +839,9 @@ impl SalinApp {
         row(ui, "Device", &backend);
         row(ui, "Model file", if self.model_ready { "Installed" } else { "Not installed" });
         row(ui, "VoiceID model", if self.voice_model_ready { "Installed (runs on the CPU)" } else { "Not installed" });
+        // [Claude] 1.0.1: Find speakers and voice isolation models.
+        row(ui, "Speaker finding", if self.voice_page.finder.segmentation_ready() { "Installed (runs on the CPU)" } else { "Not installed (VoiceID → Speakers)" });
+        row(ui, "Voice isolation", if self.voice_page.finder.isolation_ready() { "Installed (runs on the CPU)" } else { "Not installed (VoiceID → Speakers)" });
         let cards = self.voice_store.cards.len();
         row(ui, "VoiceIDs", &format!("{cards} card{}, {} collection{}", if cards == 1 { "" } else { "s" }, self.voice_store.collections.len(), if self.voice_store.collections.len() == 1 { "" } else { "s" }));
         if !self.model_ready {
@@ -996,6 +1000,7 @@ impl eframe::App for SalinApp {
         if let Some(gl) = gl {
             self.voice_page.player.shutdown_with_gl(gl);
         }
+        self.voice_page.cleanup();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {

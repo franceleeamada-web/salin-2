@@ -4,12 +4,16 @@
 mod app;
 mod audio;
 mod controls;
+mod diarize;
+mod dsp;
 mod engine;
 mod events;
 mod guide;
+mod isolation;
 mod model;
 mod overlay;
 mod settings;
+mod speakers;
 mod theme;
 mod transcript;
 mod video_player;
