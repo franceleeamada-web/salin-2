@@ -17,6 +17,7 @@ mod settings;
 mod speakers;
 mod theme;
 mod transcript;
+mod vad;
 mod video_player;
 mod voiceid;
 mod voiceid_page;
@@ -55,7 +56,6 @@ fn run() -> Result<()> {
     std::fs::create_dir_all(&model_dir)
         .with_context(|| format!("could not create the model folder at {}", model_dir.display()))?;
 
-    let model_path = model::model_path(&model_dir);
     // [Claude] 1.0.2: open the window the size it was left; every tab fits
     // any size, so nothing changes it afterwards except the user.
     let (saved_size, maximized) = match settings::load(&settings::settings_path(&app_dir)) {
@@ -75,7 +75,7 @@ fn run() -> Result<()> {
         options,
         Box::new(move |cc| {
             theme::apply(&cc.egui_ctx);
-            Ok(Box::new(app::SalinApp::new(model_path, app_dir)))
+            Ok(Box::new(app::SalinApp::new(app_dir)))
         }),
     )
     .map_err(|e| anyhow::anyhow!("the window could not be opened: {e}"))?;

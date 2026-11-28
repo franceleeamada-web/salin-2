@@ -2,7 +2,8 @@
 
 Salin is an original Rust application. Its dependencies are distributed under their own licenses; check each upstream project before redistributing a modified Salin build.
 
-- `whisper-rs`: Unlicense. `whisper.cpp`: MIT license. The multilingual model file is a separately downloaded GGML conversion of OpenAI Whisper Medium from the MIT-licensed `ggerganov/whisper.cpp` model repository; model weights are not included in this source ZIP.
+- `whisper-rs`: Unlicense. `whisper.cpp`: MIT license. The multilingual model files are separately downloaded GGML conversions of OpenAI Whisper Medium, Large-v2 and Large-v3 (MIT) from the `ggerganov/whisper.cpp` model repository (revision fb5ed936); model weights are not included in this source ZIP.
+- Speech detector (1.0.5): Silero VAD v6.2.3 (`snakers4/silero-vad`, commit 5cd79456, **MIT**), the ONNX model `silero_vad.onnx`, run through ONNX Runtime. Separately downloaded; not included. Credit: Silero Team, "Silero VAD: pre-trained enterprise-grade Voice Activity Detector", https://github.com/snakers4/silero-vad.
 - `wasapi`: MIT license.
 - `eframe` / `egui`: MIT OR Apache-2.0.
 - `reqwest`: MIT OR Apache-2.0.

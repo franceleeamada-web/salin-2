@@ -1,8 +1,15 @@
-# Salin 1.0.4
+# Salin 1.0.5
 
 A standalone Windows desktop app that listens to PC playback audio (YouTube, videos, anything your PC plays) and shows live English subtitles over your screen, translated locally. With VoiceID, each line can start with the name of the person speaking.
 
 **Full user guide:** [GUIDE.md](GUIDE.md), also built into the app (Guide tab). It covers every feature and grows with each new one.
+
+## 1.0.5: better translation, fewer made-up lines
+
+- **Pick the speech model** in Settings → Engine: **Whisper Medium** (as before), **Whisper Large-v2** (best translation into English; recommended with an NVIDIA graphics card) or **Whisper Large-v3**. Each is its own checked download, used from the next Start.
+- **Speech detector** (Silero VAD, about 2.3 MB, downloaded with the model): lines start and end on real speech instead of loudness, so music and noise are no longer sent to Whisper, quiet words are kept and lines break at real pauses. Salin falls back to loudness, and says so, if it can't be used.
+- **Beam search on the graphics card** for finished lines (better translations); the line being spoken refreshes about every half second when the PC is fast enough (it was every 1.2 s), and starts after 1 s of speech instead of 1.5 s.
+- **Loops removed**: a word or phrase Whisper repeats four or more times in a row is kept once, and a repeated segment is dropped.
 
 ## 1.0.4: one half and two quarters
 

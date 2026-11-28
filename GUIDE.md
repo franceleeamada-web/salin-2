@@ -6,7 +6,7 @@ Salin listens to what your PC is playing and shows live English subtitles over y
 
 ## Getting started
 
-1. Open Salin. The first time, it offers to download the **Whisper Medium** speech model (about 1.53 GB). Press **Download model** and wait for it to finish. The file is checked after download, so a broken download is never used.
+1. Open Salin. The first time, it offers to download the speech model (**Whisper Medium**, about 1.53 GB, unless you picked another in **Settings → Engine → Model**) and the small speech detector (about 2.3 MB). Press **Download model** and wait for it to finish. Each file is checked after download, so a broken download is never used.
 2. Press **Start** at the bottom of the window.
 3. Play any video or audio on your PC: YouTube, a streaming site, a video file, a call.
 4. English subtitles appear in the see-through overlay at the bottom of your screen, a moment after each sentence ends.
@@ -258,6 +258,18 @@ The **Map** tab shows every piece as a dot, coloured by speaker. Pieces that sou
 - Clips can't be played back later, because their sound is not kept.
 - The cleaned voices and the speakers found are kept in memory only while the file is open. **Hear: Voices only** writes the cleaned sound to a temporary file in the `voiceid` folder so the player can play it; it is deleted when the file is closed or Salin quits (and at the next start if Salin was stopped abruptly).
 
+## Speech model
+
+Pick the model in **Settings → Engine → Model**. Each one is its own download, and switching back to a model you already have does not download it again. A new choice is used the next time you press **Start**.
+
+- **Whisper Medium** (about 1.53 GB): the fastest. Use it on a PC without an NVIDIA graphics card, or when a large model can't keep up.
+- **Whisper Large-v2** (about 3.09 GB): usually the most accurate translation into English. Recommended with an NVIDIA graphics card (it needs about 4 GB of its memory).
+- **Whisper Large-v3** (about 3.10 GB): writes down speech more accurately than Large-v2, but its translation into English is often weaker. Try it if Large-v2 gets names or words wrong in your language.
+
+Salin also uses a **speech detector** (Silero VAD, about 2.3 MB, runs on the processor). It tells speech apart from music, noise and silence, so lines start and end on real speech, quiet words are kept, and music alone is never "translated". If it can't be used, Salin says so and listens for loudness instead, as before 1.0.5.
+
+On an NVIDIA graphics card, finished lines are worked out with beam search (Whisper weighs five versions of each line and keeps the best), which translates noticeably better than taking the first guess. The line being spoken is refreshed as often as the PC allows, about every half second on a fast card. When Whisper gets stuck repeating the same word or phrase, Salin keeps it once.
+
 ## Settings
 
 The **Settings** tab has **Reset layout** (tabs back where they started) and shows the audio source (the PC's whole sound output), the speech model, whether it runs on the graphics card (CUDA) or the processor (CPU), and the model download when it is missing.
@@ -268,13 +280,13 @@ Salin remembers the window's size (and whether it was maximized), where the tabs
 
 - The top bar shows the speed, for example `NVIDIA CUDA · 0.2× real time`. 0.2× means one second of speech takes 0.2 seconds to translate.
 - Above 1.0× the PC can't keep up. Salin then skips the oldest waiting sound so subtitles stay close to what is playing, and says how much it skipped.
-- Whisper Medium needs an NVIDIA graphics card (CUDA) for live subtitles. On the processor alone it is usually too slow.
+- Whisper Medium needs an NVIDIA graphics card (CUDA) for live subtitles. On the processor alone it is usually too slow. The Large models are about twice as slow as Medium; on the graphics card they should still keep up (check the speed in the top bar). If they don't, go back to Medium.
 - VoiceID adds very little: about 50 ms per line on the processor, plus about 0.2 seconds when **Remove music before naming** is on.
 - On a VoiceID file, voice isolation takes about 1 to 3 minutes per hour of video and Find speakers about 2 to 5 (Normal scan detail), on the processor.
 
 ## Privacy and files
 
-- No cloud service is used. The only downloads are the models, each checked before use: the speech model, the voiceprint model, and for VoiceID's automatic features the speaker-finding model and the two voice isolation models.
+- No cloud service is used. The only downloads are the models, each checked before use: the speech model and speech detector, the voiceprint model, and for VoiceID's automatic features the speaker-finding model and the two voice isolation models.
 - Salin's files are in its own folder: `models` (all the models), `settings.json`, and `voiceid` (VoiceID cards).
 - Uninstalling with `Uninstall-Salin.ps1` keeps the models, settings and VoiceID cards. Add `-RemoveModel` to remove them too.
 
@@ -282,7 +294,8 @@ Salin remembers the window's size (and whether it was maximized), where the tabs
 
 - **No subtitles appear**: check that Salin says **LIVE** and the sound meter moves while something plays. Salin listens to the default Windows playback device; sound sent to another device is not heard.
 - **Wrong language**: switch to **Manual language** and pick the language.
-- **Subtitles lag behind**: look at the speed in the top bar. Above 1.0× the PC is too slow for live translation (see **Speed**).
+- **Subtitles lag behind**: look at the speed in the top bar. Above 1.0× the PC is too slow for live translation (see **Speed**). With a Large model, try Whisper Medium.
+- **Lines appear for music or silence, or words are made up**: make sure the speech detector is installed (no warning about it in the window). Large-v2 makes things up less often than Medium.
 - **The overlay is gone**: turn on **Show overlay** in the Overlay tab. If it is off-screen (a monitor was unplugged), it comes back to the bottom centre on the next start.
 - **The player says it can't load libmpv-2.dll**: VoiceID's player uses mpv. Put `libmpv-2.dll` in an `mpv` folder inside Salin's folder, or next to salin.exe, or set the `SALIN_MPV_DLL` environment variable to its full path.
 - **A file won't open in VoiceID**: Salin uses mpv to read it; a file mpv can't play can't be used.

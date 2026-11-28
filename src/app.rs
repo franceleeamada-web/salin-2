@@ -26,7 +26,8 @@ const DETECTION_LABEL: &str = "Detected from the speech; re-checked every 30 s";
 const SECTION_WIDTH: f32 = 320.0;
 
 pub struct SalinApp {
-    model_path: PathBuf,
+    /// [Claude] 1.0.5: the Whisper model chosen in Settings → Engine.
+    whisper_model: model::WhisperModel,
     model_dir: PathBuf,
     events_tx: Sender<UiEvent>,
     events_rx: Receiver<UiEvent>,
@@ -92,8 +93,7 @@ pub struct SalinApp {
 }
 
 impl SalinApp {
-    pub fn new(model_path: PathBuf, data_dir: PathBuf) -> Self {
-        let model_ready = model::model_is_ready(&model_path);
+    pub fn new(data_dir: PathBuf) -> Self {
         let settings_path = settings::settings_path(&data_dir);
         let (saved, settings_problem) = match settings::load(&settings_path) {
             settings::Loaded::Ok(saved) => (saved, None),
@@ -106,6 +106,8 @@ impl SalinApp {
             }
         };
         let model_dir = data_dir.join("models");
+        let whisper_model = saved.whisper_model;
+        let model_ready = whisper_model.is_ready(&model_dir);
         let voice_store_path = voiceid::store_path(&data_dir);
         let mut warning = None;
         let voice_store = match voiceid::load(&voice_store_path) {
@@ -137,7 +139,7 @@ impl SalinApp {
         languages.sort_by(|a, b| a.1.cmp(&b.1));
         Self {
             model_ready,
-            model_path,
+            whisper_model,
             model_dir,
             events_tx,
             events_rx,
@@ -153,7 +155,7 @@ impl SalinApp {
             status: if model_ready {
                 "Ready".to_owned()
             } else {
-                "Whisper Medium model needs to be installed".to_owned()
+                format!("{} needs to be installed", whisper_model.name())
             },
             last_error: settings_problem,
             detected_language: "Not detected".to_owned(),
@@ -211,14 +213,14 @@ impl SalinApp {
                 UiEvent::ModelProgress { downloaded, total } => {
                     self.download_bytes = downloaded;
                     self.download_total = total;
-                    self.status = "Downloading Whisper Medium".to_owned();
+                    self.status = format!("Downloading {}", self.whisper_model.name());
                 }
                 UiEvent::ModelReady => {
-                    self.model_ready = true;
+                    self.model_ready = self.whisper_model.is_ready(&self.model_dir);
                     self.downloading = false;
                     self.download_bytes = 0;
                     self.download_total = None;
-                    self.status = "Whisper Medium installed".to_owned();
+                    self.status = format!("{} installed", self.whisper_model.name());
                     self.last_error = None;
                     self.join_finished_workers();
                 }
@@ -355,12 +357,14 @@ impl SalinApp {
         self.downloading = true;
         self.download_bytes = 0;
         self.download_total = None;
-        let path = model::model_path(&self.model_dir);
-        self.download_handle = Some(model::start_download(
-            path,
-            self.events_tx.clone(),
-            self.download_cancel.clone(),
-        ));
+        match model::start_download(self.whisper_model, self.model_dir.clone(), self.events_tx.clone(), self.download_cancel.clone()) {
+            Ok(handle) => self.download_handle = Some(handle),
+            Err(error) => {
+                self.downloading = false;
+                self.last_error = Some(format!("The model download could not start: {error}"));
+                self.status = "Model download failed".to_owned();
+            }
+        }
     }
 
     fn cancel_download(&mut self) {
@@ -387,13 +391,17 @@ impl SalinApp {
         self.detected_code = if self.mode == TranslationMode::Manual { self.manual_language.clone() } else { String::new() };
         self.detected_confidence = 0.0;
         self.starting = true;
-        self.status = "Loading Whisper Medium".to_owned();
+        self.status = format!("Loading {}", self.whisper_model.name());
         let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<f32>>(600);
         let stop = Arc::new(AtomicBool::new(false));
         self.stop_flag = Some(stop.clone());
         self.pending_audio_tx = Some(audio_tx);
 
-        let model_path = self.model_path.clone();
+        let engine_model = engine::EngineModel {
+            path: self.whisper_model.path(&self.model_dir),
+            name: self.whisper_model.name(),
+            vad_path: self.model_dir.join(model::VAD.file),
+        };
         let mode = self.mode;
         let manual = self.manual_language.clone();
         let events = self.events_tx.clone();
@@ -407,7 +415,7 @@ impl SalinApp {
             .name("salin-whisper-worker".to_owned())
             .spawn(move || {
                 if let Err(error) = engine::run_translation_worker(
-                    model_path,
+                    engine_model,
                     mode,
                     manual,
                     audio_rx,
@@ -704,7 +712,8 @@ impl SalinApp {
 
     fn model_download_block(&mut self, ui: &mut egui::Ui) {
         controls::section_title(ui, "Speech model");
-        ui.label(RichText::new(format!("Whisper Medium is not installed ({}).", model::MODEL_SIZE_LABEL)).size(11.0));
+        let missing: Vec<String> = self.whisper_model.missing(&self.model_dir).iter().map(|m| format!("{} ({})", m.name, m.size_label)).collect();
+        ui.label(RichText::new(format!("Not installed yet: {}.", missing.join(" and "))).size(11.0));
         ui.horizontal(|ui| {
             if !self.downloading {
                 if ui.button("Download model").clicked() {
@@ -884,7 +893,22 @@ impl SalinApp {
             }
             1 => {
                 controls::section_title(ui, "Engine");
-                row(ui, "Model", "Whisper Medium");
+                // [Claude] 1.0.5: the model list.
+                let mut choice = self.whisper_model;
+                let choices: Vec<(model::WhisperModel, String)> = model::WhisperModel::ALL.iter().map(|m| (*m, m.choice_label())).collect();
+                ui.add_enabled_ui(!self.downloading, |ui| {
+                    controls::dropdown_row(ui, "salin_whisper_model", "Model", "Large models translate better and need an NVIDIA GPU to keep up. Each model is its own download; switching back does not download again.", &mut choice, &choices);
+                });
+                if choice != self.whisper_model {
+                    self.whisper_model = choice;
+                    self.model_ready = choice.is_ready(&self.model_dir);
+                    if !self.running && !self.starting {
+                        self.status = if self.model_ready { "Ready".to_owned() } else { format!("{} needs to be installed", choice.name()) };
+                    }
+                }
+                if self.running || self.starting {
+                    ui.label(RichText::new("A new model is used the next time you press Start.").size(10.0).color(theme::muted()));
+                }
                 let backend = if self.running || self.starting { self.backend.clone() } else { "Auto".to_owned() };
                 row(ui, "Device", &backend);
                 row(ui, "Model file", if self.model_ready { "Installed" } else { "Not installed" });
@@ -975,6 +999,7 @@ impl SalinApp {
             overlay_position: position.or(self.saved_settings.overlay_position),
             overlay_size: size.or(self.saved_settings.overlay_size),
             voiceid: self.voice_settings.clone(),
+            whisper_model: self.whisper_model,
             window_size: self.window_size,
             window_maximized: self.window_maximized,
             dock: self.dock.clone(),
@@ -1136,7 +1161,7 @@ mod tests {
     fn every_tab_draws_in_both_halves_headless() {
         let dir = std::env::temp_dir().join(format!("salin-app-test-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("models")).unwrap();
-        let mut app = SalinApp::new(dir.join("models").join("none.bin"), dir.clone());
+        let mut app = SalinApp::new(dir.clone());
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         let mut time = 0.0;

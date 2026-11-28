@@ -2,6 +2,7 @@ use crate::events::{TranscriptEntry, TranslationMode, UiEvent};
 use crate::voiceid::{Matcher, SpeakerLabel};
 use crate::isolation::{self, VoiceIsolator};
 use crate::model;
+use crate::vad::{self, SileroVad};
 use crate::voiceprint::{self, VoiceprintModel};
 use anyhow::{Context, Result};
 use std::collections::VecDeque;
@@ -33,13 +34,30 @@ const MIN_WHISPER_AUDIO: usize = SAMPLE_RATE + SAMPLE_RATE / 10;
 const MAX_BACKLOG: usize = SAMPLE_RATE * 12;
 /// Re-check the spoken language this often in Automatic mode.
 const LANGUAGE_REFRESH: Duration = Duration::from_secs(30);
-/// Live (unfinished) line refresh interval.
-const PARTIAL_INTERVAL: Duration = Duration::from_millis(1200);
-const PARTIAL_MIN_AUDIO: usize = SAMPLE_RATE * 3 / 2;
+/// [Claude] 1.0.5: the live (unfinished) line is refreshed as often as the
+/// PC allows: at least this far apart, and never more often than twice the
+/// time the last refresh took.
+const PARTIAL_MIN_INTERVAL: Duration = Duration::from_millis(500);
+const PARTIAL_MIN_AUDIO: usize = SAMPLE_RATE;
+/// Live lines are made only while finished lines take less than this share
+/// of real time, so they never hold up the finished text.
+const PARTIAL_SPEED_LIMIT: f32 = 0.6;
+/// [Claude] 1.0.5: beam search width for finished lines on the GPU (Whisper's
+/// own default for best quality). The CPU build keeps greedy decoding.
+const BEAM_SIZE: i32 = 5;
 
 pub(crate) struct Phrase {
     pub(crate) samples: Vec<f32>,
     pub(crate) start_sample: u64,
+}
+
+/// [Claude] 1.0.5: what decides whether a frame is speech.
+enum Detector {
+    /// The loudness level against the background (before 1.0.5, and when the
+    /// speech detector cannot be used).
+    Loudness { noise_floor: f32 },
+    /// Silero VAD; `speaking` gives it a lower bar to keep speech going.
+    Silero { vad: Box<SileroVad>, speaking: bool },
 }
 
 /// Splits the continuous PC audio into phrases at natural pauses.
@@ -48,30 +66,51 @@ pub(crate) struct PhraseSplitter {
     current_start: u64,
     position: u64,
     frame: Vec<f32>,
+    frame_len: usize,
     in_speech: bool,
     speech_samples: usize,
     pause_samples: usize,
-    noise_floor: f32,
+    detector: Detector,
+    /// [Claude] 1.0.5: the speech detector failed with this message and the
+    /// loudness level took over; the worker reports it once.
+    pub(crate) detector_failed: Option<String>,
 }
 
 impl PhraseSplitter {
+    /// Loudness detection only.
     pub(crate) fn new() -> Self {
+        Self::with_detector(Detector::Loudness { noise_floor: 0.01 }, FRAME)
+    }
+
+    /// [Claude] 1.0.5: Silero VAD decides what is speech.
+    pub(crate) fn with_vad(vad: SileroVad) -> Self {
+        Self::with_detector(Detector::Silero { vad: Box::new(vad), speaking: false }, vad::CHUNK)
+    }
+
+    fn with_detector(detector: Detector, frame_len: usize) -> Self {
         Self {
             current: Vec::with_capacity(MAX_PHRASE + SAMPLE_RATE),
             current_start: 0,
             position: 0,
-            frame: Vec::with_capacity(FRAME),
+            frame: Vec::with_capacity(frame_len),
+            frame_len,
             in_speech: false,
             speech_samples: 0,
             pause_samples: 0,
-            noise_floor: 0.01,
+            detector,
+            detector_failed: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn uses_vad(&self) -> bool {
+        matches!(self.detector, Detector::Silero { .. })
     }
 
     pub(crate) fn push(&mut self, block: &[f32], out: &mut VecDeque<Phrase>) {
         for &sample in block {
             self.frame.push(sample);
-            if self.frame.len() == FRAME {
+            if self.frame.len() == self.frame_len {
                 let frame = std::mem::take(&mut self.frame);
                 self.push_frame(&frame, out);
                 self.frame = frame;
@@ -80,19 +119,40 @@ impl PhraseSplitter {
         }
     }
 
-    fn push_frame(&mut self, frame: &[f32], out: &mut VecDeque<Phrase>) {
-        let rms = (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt();
-        // Track the background level: fall quickly, rise slowly.
-        if rms < self.noise_floor {
-            self.noise_floor = self.noise_floor * 0.9 + rms * 0.1;
-        } else {
-            self.noise_floor = self.noise_floor * 0.999 + rms * 0.001;
+    fn is_speech(&mut self, frame: &[f32]) -> bool {
+        match &mut self.detector {
+            Detector::Loudness { noise_floor } => {
+                let rms = (frame.iter().map(|s| s * s).sum::<f32>() / frame.len() as f32).sqrt();
+                // Track the background level: fall quickly, rise slowly.
+                if rms < *noise_floor {
+                    *noise_floor = *noise_floor * 0.9 + rms * 0.1;
+                } else {
+                    *noise_floor = *noise_floor * 0.999 + rms * 0.001;
+                }
+                // Never let steady loud audio (music, a busy scene) become the
+                // "silence" level, or speech over it would be thrown away.
+                *noise_floor = noise_floor.min(0.015);
+                let threshold = (*noise_floor * 2.2).max(0.003);
+                rms > threshold
+            }
+            Detector::Silero { vad, speaking } => match vad.probability(frame) {
+                Ok(probability) => {
+                    *speaking = probability > if *speaking { vad::KEEP_THRESHOLD } else { vad::START_THRESHOLD };
+                    *speaking
+                }
+                Err(error) => {
+                    // Keep listening with the loudness level from here on.
+                    self.detector_failed = Some(error);
+                    self.detector = Detector::Loudness { noise_floor: 0.01 };
+                    self.frame_len = FRAME;
+                    true
+                }
+            },
         }
-        // Never let steady loud audio (music, a busy scene) become the
-        // "silence" level, or speech over it would be thrown away.
-        self.noise_floor = self.noise_floor.min(0.015);
-        let threshold = (self.noise_floor * 2.2).max(0.003);
-        let is_speech = rms > threshold;
+    }
+
+    fn push_frame(&mut self, frame: &[f32], out: &mut VecDeque<Phrase>) {
+        let is_speech = self.is_speech(frame);
 
         if self.current.is_empty() {
             self.current_start = self.position;
@@ -298,8 +358,15 @@ impl SpeakerNamer {
     }
 }
 
+/// [Claude] 1.0.5: the Whisper model to load and the speech detector file.
+pub struct EngineModel {
+    pub path: PathBuf,
+    pub name: &'static str,
+    pub vad_path: PathBuf,
+}
+
 pub fn run_translation_worker(
-    model_path: PathBuf,
+    model: EngineModel,
     mode: TranslationMode,
     manual_language: String,
     audio_rx: Receiver<Vec<f32>>,
@@ -308,18 +375,26 @@ pub fn run_translation_worker(
     voice: Option<VoiceSetup>,
 ) -> Result<()> {
     let mut namer = SpeakerNamer { setup: voice, model: None, reported: None, isolator: None, isolation_failed: false };
-    let _ = events.send(UiEvent::Status("Loading Whisper Medium".to_owned()));
+    let _ = events.send(UiEvent::Status(format!("Loading {}", model.name)));
     let use_gpu = cfg!(feature = "cuda");
     let mut context_parameters = WhisperContextParameters::default();
     context_parameters.use_gpu(use_gpu);
-    let context = WhisperContext::new_with_params(&model_path, context_parameters)
-        .with_context(|| format!("could not load Whisper model from {}", model_path.display()))?;
+    let context = WhisperContext::new_with_params(&model.path, context_parameters)
+        .with_context(|| format!("could not load {} from the models folder", model.name))?;
     let mut state = context.create_state().context("could not create the Whisper translation state")?;
     let backend = if use_gpu { "NVIDIA CUDA" } else { "CPU" };
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
     let _ = events.send(UiEvent::EngineReady { backend: backend.to_owned() });
 
-    let mut splitter = PhraseSplitter::new();
+    // [Claude] 1.0.5: Silero VAD finds the speech; without it Salin listens
+    // for loudness as before, and says so.
+    let mut splitter = match SileroVad::load(&model.vad_path) {
+        Ok(vad) => PhraseSplitter::with_vad(vad),
+        Err(error) => {
+            let _ = events.send(UiEvent::Warning(format!("The speech detector is off, so speech is found by loudness (music may be taken for speech): {error}")));
+            PhraseSplitter::new()
+        }
+    };
     let mut ready = VecDeque::<Phrase>::new();
     let mut language = LanguageCache {
         code: matches!(mode, TranslationMode::Manual).then(|| manual_language.clone()),
@@ -329,6 +404,7 @@ pub fn run_translation_worker(
     // Measured processing time per second of audio; drives the live line.
     let mut speed_ratio = 1.0_f32;
     let mut last_partial = Instant::now();
+    let mut partial_cost = Duration::ZERO;
     let mut audio_open = true;
 
     while !stop.load(Ordering::Relaxed) {
@@ -344,6 +420,9 @@ pub fn run_translation_worker(
         }
         if !audio_open {
             splitter.flush(&mut ready);
+        }
+        if let Some(error) = splitter.detector_failed.take() {
+            let _ = events.send(UiEvent::Warning(format!("The speech detector stopped, so speech is now found by loudness: {error}")));
         }
 
         let waiting: usize = ready.iter().map(|p| p.samples.len()).sum();
@@ -394,11 +473,13 @@ pub fn run_translation_worker(
 
         // Nothing finished yet: show what is being said right now, but only
         // when this PC is fast enough that it will not delay the final text.
-        if speed_ratio < 0.45 && last_partial.elapsed() >= PARTIAL_INTERVAL && !language.is_stale() {
+        let interval = PARTIAL_MIN_INTERVAL.max(partial_cost * 2);
+        if speed_ratio < PARTIAL_SPEED_LIMIT && last_partial.elapsed() >= interval && !language.is_stale() {
             if let Some(audio) = splitter.in_progress() {
                 let audio = audio.to_vec();
                 last_partial = Instant::now();
                 let lines = transcribe(&mut state, &audio, mode, &mut language, threads, true, &events)?;
+                partial_cost = last_partial.elapsed();
                 let _ = events.send(UiEvent::Partial(lines.join(" ")));
             }
         }
@@ -434,7 +515,14 @@ fn transcribe(
         _ => code.as_deref() != Some("en"),
     };
 
-    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+    // [Claude] 1.0.5: finished lines on the GPU use beam search, which
+    // translates noticeably better; live lines stay greedy for speed.
+    let strategy = if cfg!(feature = "cuda") && !partial {
+        SamplingStrategy::BeamSearch { beam_size: BEAM_SIZE, patience: -1.0 }
+    } else {
+        SamplingStrategy::Greedy { best_of: 1 }
+    };
+    let mut params = FullParams::new(strategy);
     params.set_n_threads(threads as i32);
     params.set_language(Some(code.as_deref().unwrap_or("auto")));
     params.set_translate(translate);
@@ -447,11 +535,12 @@ fn transcribe(
     params.set_print_progress(false);
     params.set_print_realtime(false);
     params.set_print_timestamps(false);
-    if !cfg!(feature = "cuda") {
+    if !cfg!(feature = "cuda") || partial {
         // CPU only: Whisper always encodes a 30 s window, padding short
         // phrases with silence. Encoding only the phrase's own length (plus
         // a margin) is several times faster; the GPU build keeps the full
-        // window for best quality.
+        // window for best quality on finished lines ([Claude] 1.0.5: live
+        // lines use the short window on the GPU too, so they come sooner).
         params.set_audio_ctx(audio_context_for(audio.len()));
     }
     if partial {
@@ -477,7 +566,10 @@ fn transcribe(
         }
         let text = segment.to_str_lossy().map(|t| t.trim().to_owned()).unwrap_or_default();
         if let Some(clean) = clean_text(&text) {
-            lines.push(clean);
+            // [Claude] 1.0.5: a segment repeated word for word is a loop.
+            if lines.last() != Some(&clean) {
+                lines.push(clean);
+            }
         }
     }
     Ok(lines)
@@ -514,7 +606,42 @@ fn clean_text(text: &str) -> Option<String> {
     if STOCK.iter().any(|stock| lower.contains(stock)) {
         return None;
     }
-    Some(trimmed.to_owned())
+    Some(collapse_repeats(trimmed))
+}
+
+/// [Claude] 1.0.5: Whisper sometimes gets stuck and repeats a word or phrase
+/// over and over. A run of the same one to eight words said LOOP_REPEATS or
+/// more times in a row is kept once. Real speech rarely repeats that much.
+const LOOP_REPEATS: usize = 4;
+
+fn collapse_repeats(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let keys: Vec<String> = words.iter().map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase()).collect();
+    let mut out: Vec<&str> = Vec::with_capacity(words.len());
+    let mut i = 0;
+    while i < words.len() {
+        let mut jumped = false;
+        for n in 1..=8 {
+            if i + n * LOOP_REPEATS > words.len() {
+                break;
+            }
+            let mut repeats = 1;
+            while i + (repeats + 1) * n <= words.len() && keys[i + repeats * n..i + (repeats + 1) * n] == keys[i..i + n] {
+                repeats += 1;
+            }
+            if repeats >= LOOP_REPEATS {
+                out.extend_from_slice(&words[i..i + n]);
+                i += repeats * n;
+                jumped = true;
+                break;
+            }
+        }
+        if !jumped {
+            out.push(words[i]);
+            i += 1;
+        }
+    }
+    out.join(" ")
 }
 
 #[cfg(test)]
@@ -599,7 +726,8 @@ mod tests {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let worker = std::thread::spawn(move || {
-            run_translation_worker(model.into(), mode, "en".into(), audio_rx, events_tx, worker_stop, None)
+            let vad_path = std::env::var("SALIN_TEST_VAD").unwrap_or_default().into();
+            run_translation_worker(EngineModel { path: model.into(), name: "test model", vad_path }, mode, "en".into(), audio_rx, events_tx, worker_stop, None)
         });
         loop {
             match events_rx.recv().unwrap() {
@@ -637,6 +765,7 @@ mod tests {
                 }
                 UiEvent::Performance { speed_ratio, backlog_seconds } => println!("          speed {speed_ratio:.2}x, waiting {backlog_seconds:.1}s"),
                 UiEvent::Status(s) => println!("[{now:5.1}s] status: {s}"),
+                UiEvent::Warning(w) => println!("[{now:5.1}s] warning: {w}"),
                 UiEvent::LanguageDetected { code, .. } => println!("[{now:5.1}s] language: {code}"),
                 UiEvent::Error(e) => panic!("{e}"),
                 _ => {}
@@ -657,5 +786,49 @@ mod tests {
         assert_eq!(clean_text("(music)"), None);
         assert_eq!(clean_text("Thanks for watching!"), None);
         assert_eq!(clean_text("Good morning, everyone."), Some("Good morning, everyone.".to_owned()));
+    }
+
+    #[test]
+    fn repeated_loops_are_kept_once() {
+        assert_eq!(collapse_repeats("I am going home home home home home home"), "I am going home");
+        assert_eq!(collapse_repeats("Thank you. Thank you. Thank you. Thank you. Thank you."), "Thank you.");
+        assert_eq!(collapse_repeats("we will go we will go we will go we will go now"), "we will go now");
+        // Ordinary repetition stays.
+        assert_eq!(collapse_repeats("no, no, no, I said"), "no, no, no, I said");
+        assert_eq!(collapse_repeats("very very good"), "very very good");
+        assert_eq!(collapse_repeats(""), "");
+    }
+
+    /// [Claude] 1.0.5: with the real speech detector, steady tones and silence
+    /// make no phrases while a speech recording does.
+    /// SALIN_TEST_VAD=<silero_vad.onnx> [SALIN_TEST_WAV=<16 kHz mono WAV>] cargo test --release vad_splitter -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn vad_splitter_on_real_model() {
+        let path = std::env::var("SALIN_TEST_VAD").expect("SALIN_TEST_VAD");
+        let load = || PhraseSplitter::with_vad(SileroVad::load(std::path::Path::new(&path)).unwrap());
+        let mut splitter = load();
+        let mut out = VecDeque::new();
+        splitter.push(&tone(3.0, 0.0), &mut out);
+        splitter.push(&tone(10.0, 0.2), &mut out);
+        splitter.push(&tone(2.0, 0.0), &mut out);
+        assert!(splitter.uses_vad(), "{:?}", splitter.detector_failed);
+        println!("tone and silence: {} phrases", out.len());
+        assert!(out.is_empty(), "a steady tone was taken for speech");
+        if let Ok(wav) = std::env::var("SALIN_TEST_WAV") {
+            let bytes = std::fs::read(wav).unwrap();
+            let at = bytes.windows(4).position(|w| w == b"data").unwrap() + 8;
+            let samples: Vec<f32> = bytes[at..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+            let mut splitter = load();
+            let mut out = VecDeque::new();
+            for block in samples.chunks(SAMPLE_RATE / 10) {
+                splitter.push(block, &mut out);
+            }
+            splitter.push(&tone(1.0, 0.0), &mut out);
+            for p in &out {
+                println!("phrase {:.2}-{:.2} s", p.start_sample as f32 / SAMPLE_RATE as f32, (p.start_sample as usize + p.samples.len()) as f32 / SAMPLE_RATE as f32);
+            }
+            assert!(!out.is_empty(), "no speech found in the recording");
+        }
     }
 }

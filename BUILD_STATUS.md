@@ -1,4 +1,16 @@
-# Salin 1.0.4 — build status
+# Salin 1.0.5 — build status
+
+## What changed in 1.0.5
+
+- **Model choice** (`src/model.rs`): `WhisperModel` (Medium, LargeV2, LargeV3; saved as `Settings.whisper_model`, Medium when missing). `WHISPER_LARGE_V2` / `WHISPER_LARGE_V3` are the full-precision GGML files from the same pinned `ggerganov/whisper.cpp` revision as Medium, with their SHA-256 from the Hugging Face listing. `start_download` now fetches whatever is missing of the chosen model and `VAD` through `start_models_download`. `model_path`, `model_is_ready`, `MODEL_FILE` and `MODEL_SIZE_LABEL` are gone; `SalinApp::new` takes only the data folder. Settings → Engine → Model is a `controls::dropdown_row` (disabled while downloading); a change applies at the next Start.
+- **Speech detector** (`src/vad.rs`, new): Silero VAD v6.2.3 (MIT) through ONNX Runtime on the CPU, stateful, 512-sample chunks with 64 samples of context, start at 0.5 and keep at 0.35. `PhraseSplitter` has a `Detector` (Loudness as before, or Silero) and frames of the detector's size; a detector error switches to loudness and the worker shows a warning. The worker warns when the detector file can't be loaded. Existing installs see the 2.3 MB file as missing and press Download model once (the Whisper file already there is skipped).
+- **Decoding** (`src/engine.rs`): finished lines use beam search (5) in the CUDA build; greedy on the CPU and for live lines. Live lines: every max(0.5 s, 2 × the last live pass) instead of 1.2 s, from 1 s of speech instead of 1.5 s, while finished lines run below 0.6× real time (was 0.45×); in the CUDA build live lines use the short audio window too (finished lines keep the full 30 s window).
+- **Loops**: `collapse_repeats` keeps once any run of the same 1–8 words repeated 4+ times; a segment equal to the one before is dropped.
+- Docs: GUIDE.md **Speech model** section, Speed and Troubleshooting notes; THIRD_PARTY.md (Large models, Silero VAD).
+- Tests: `repeated_loops_are_kept_once`; ignored real-model tests `vad::tests::silero_runs_on_real_model` and `engine::tests::vad_splitter_on_real_model` (`SALIN_TEST_VAD`, optional `SALIN_TEST_WAV`); `wav_end_to_end_at_real_time` uses `SALIN_TEST_VAD` when set. `guide_has_the_main_sections` expects Speech model.
+- Verification (laptop, 2026-11-28, CPU build; the laptop has no CUDA): `Build-Salin.ps1` built 1.0.5 (CPU only); `cargo test --release`: 67 passed, 0 failed, 9 ignored. Real models: `silero_runs_on_real_model` (silence ≤ 0.009, steady tone ≤ 0.135, a TTS speech recording 202 of 295 chunks speech) and `vad_splitter_on_real_model` (tone and silence: no phrases; the recording: three phrases at its sentence ends) passed; `wav_end_to_end_at_real_time` with Whisper Medium on the CPU and added noise gave three correct lines cut at sentence ends with the detector, two lines cut mid-sentence without it. Not checked: the CUDA build, beam search on the GPU, Large-v2/v3 (not downloaded on the laptop), non-English speech, on screen.
+
+# Salin 1.0.4
 
 ## What changed in 1.0.4
 
