@@ -1,4 +1,34 @@
-# Salin 1.0.2 — build status
+# Salin 1.0.5 — build status
+
+## What changed in 1.0.5
+
+- **Model choice** (`src/model.rs`): `WhisperModel` (Medium, LargeV2, LargeV3; saved as `Settings.whisper_model`, Medium when missing). `WHISPER_LARGE_V2` / `WHISPER_LARGE_V3` are the full-precision GGML files from the same pinned `ggerganov/whisper.cpp` revision as Medium, with their SHA-256 from the Hugging Face listing. `start_download` now fetches whatever is missing of the chosen model and `VAD` through `start_models_download`. `model_path`, `model_is_ready`, `MODEL_FILE` and `MODEL_SIZE_LABEL` are gone; `SalinApp::new` takes only the data folder. Settings → Engine → Model is a `controls::dropdown_row` (disabled while downloading); a change applies at the next Start.
+- **Speech detector** (`src/vad.rs`, new): Silero VAD v6.2.3 (MIT) through ONNX Runtime on the CPU, stateful, 512-sample chunks with 64 samples of context, start at 0.5 and keep at 0.35. `PhraseSplitter` has a `Detector` (Loudness as before, or Silero) and frames of the detector's size; a detector error switches to loudness and the worker shows a warning. The worker warns when the detector file can't be loaded. Existing installs see the 2.3 MB file as missing and press Download model once (the Whisper file already there is skipped).
+- **Decoding** (`src/engine.rs`): finished lines use beam search (5) in the CUDA build; greedy on the CPU and for live lines. Live lines: every max(0.5 s, 2 × the last live pass) instead of 1.2 s, from 1 s of speech instead of 1.5 s, while finished lines run below 0.6× real time (was 0.45×); in the CUDA build live lines use the short audio window too (finished lines keep the full 30 s window).
+- **Loops**: `collapse_repeats` keeps once any run of the same 1–8 words repeated 4+ times; a segment equal to the one before is dropped.
+- Docs: GUIDE.md **Speech model** section, Speed and Troubleshooting notes; THIRD_PARTY.md (Large models, Silero VAD).
+- Tests: `repeated_loops_are_kept_once`; ignored real-model tests `vad::tests::silero_runs_on_real_model` and `engine::tests::vad_splitter_on_real_model` (`SALIN_TEST_VAD`, optional `SALIN_TEST_WAV`); `wav_end_to_end_at_real_time` uses `SALIN_TEST_VAD` when set. `guide_has_the_main_sections` expects Speech model.
+- Verification (laptop, 2026-11-28, CPU build; the laptop has no CUDA): `Build-Salin.ps1` built 1.0.5 (CPU only); `cargo test --release`: 67 passed, 0 failed, 9 ignored. Real models: `silero_runs_on_real_model` (silence ≤ 0.009, steady tone ≤ 0.135, a TTS speech recording 202 of 295 chunks speech) and `vad_splitter_on_real_model` (tone and silence: no phrases; the recording: three phrases at its sentence ends) passed; `wav_end_to_end_at_real_time` with Whisper Medium on the CPU and added noise gave three correct lines cut at sentence ends with the detector, two lines cut mid-sentence without it. Not checked: the CUDA build, beam search on the GPU, Large-v2/v3 (not downloaded on the laptop), non-English speech, on screen.
+
+# Salin 1.0.4
+
+## What changed in 1.0.4
+
+- **The half and two quarters** (`src/dock.rs`, Franz): `DockState.panels` is now three panels (0 the half, 1 the top quarter, 2 the bottom quarter), with `split` (the half's width), `split_quarters` (the top quarter's height) and `half_right` (which side the half is on). `rects` lays them out; two dividers (`one_divider`); ⇄ after the half's + and a right-click item swap the sides. `PanelTab::home`: Media → half, People/Speakers/Map/Matching → top, the rest → bottom. Default split 0.5.
+- **Old layouts**: `DockState` deserializes through `SavedDock`, so 1.0.3's two halves load (left half → the half, right half's tabs → the quarter each belongs in, front tab and divider kept). `Settings.dock` uses `dock::lenient`: an unreadable layout gives the default, never a damaged settings.json.
+- Tests: `two_halves_from_1_0_3_load`, `half_and_quarters_split_swap_and_fill`; `dock_draws_and_wraps_headless` draws all three panels with the half on each side; `every_tab_draws_in_both_halves_headless` puts every tab in each panel, half on the left and the right.
+- Verification (laptop, 2026-11-28): `Build-Salin.ps1` (CPU build; no CUDA toolkit on the laptop; LIBCLANG_PATH set to an existing libclang.dll); `cargo test --release`: 66 passed, 0 failed, 7 ignored. Not checked: on screen.
+
+## What changed in 1.0.3
+
+- **Two halves** (`src/dock.rs`, new): Lalim 1.0.15's dock (`src/dock.rs` there) cut to two panels split by one vertical divider. `PanelTab` (Media, People, Speakers, Map, Matching, Translate, Overlay, Transcript, Settings, Guide), `DockState` (tabs per half, front tab, divider as a part of the width, focus; saved as `Settings.dock`; a half filling the window is not saved). Tab rows wrap instead of hiding tabs. Drag a tab to the other half's row, right-click Move to / Fill window / Close, + menu, double-click to fill. Transcript is left out of the rows while the overlay is on. The old tab bar, `Tab`, `COLUMN_WIDTH` and the 1.0.2 wide/narrow VoiceID switch are gone. Window: 1280 × 800 by default, at least 760 × 480 (a saved size below that, such as 1.0.2's 400 × 640, falls back to the default).
+- **Scaling** (`controls::flow_sections`, `column_count`, `split_columns`): a page's sections go into as many columns of at least 320 points as fit (up to 4), split in order so the tallest column is as short as possible (by the heights drawn last frame). Used by Translate, Overlay, Settings, Speakers and Matching. People: card grid (cards at least 190 wide) with the details 340 wide beside it when there is room. Map: as big as the panel allows (up to 900). Guide: contents column beside the text (text at most 820 wide) from 620 wide.
+- **VoiceID page** (`src/voiceid_page.rs`): `show()` is split into `tick()` (jobs, finder, play queue, keys; every frame) and `media_tab`, `people_tab`, `speakers_tab`, `map_tab`, `matching_tab`. Keys (`Keys { media, people }`): Ctrl+Z, Delete/Backspace, C, F2, 1–9, Esc, plus the player keys while Media shows. Number n gives the selection to card n (a new card past the last one); with only a marked part, adds the part. Cards are deleted at once with an undo step (no confirm). Collections are chips (drop a card to move it, double-click to rename, right-click Rename/Delete). Cards: drag to a collection, double-click/F2/✎ rename in place, 🗑 delete, right-click menu; drop pieces or a speaker on a card to give/pair; "Drop here for a new person" while dragging.
+- **Lanes** (`src/speakers.rs`): one selection (`selected`, also the map's circle) replaces `selected_piece` and `map_selected`. Click selects and seeks, Shift/Ctrl adds, double-click plays, drag a piece body = `PieceDrag` (to a lane: move; to a card: assign), drag a lane name = `SpeakerDrag` (to a card: pair; to a lane: merge), edges resize as before. `toolbar()` over the lanes. New `cut` (at the playhead, 0.1 s from either edge; the selected pieces under it, else all under it), `delete_chosen`, `assign` (to the card's lane, pairs a whole speaker, else a new lane), `pair` (joins the card's lane if there is one), `rename_group` (renames the card when paired), `give`. Speech given to a card is queued while another clip is being made. `Undo` steps (lanes snapshot, deleted card, card name, deleted collection, collection name), 60 kept. `new_group` never reuses an id in use. Speakers tab sections use `flow_sections`; group rows get rename, Give to, 🗑.
+- `controls::rename_box`: the in-place name box (Enter or click away keeps, Esc cancels).
+- Tests: `dock` (move/close/reveal, sanitize and JSON, split and fill, headless draw with wrapping rows and a hidden front tab), `sections_flow_into_balanced_columns`, `cut_delete_and_undo`, `assign_and_pair`, `drag_piece_to_another_lane_headless`, `page_tabs_draw_headless` (all five VoiceID tabs from 300 × 200 to 1920 × 1080, nothing wider than its panel from 380 up), `numbers_give_pieces_and_undo_brings_cards_back`, `every_tab_draws_in_both_halves_headless` (the whole window, every tab in each half, 760 × 480 to 1920 × 1080). The lanes test now expects click = select and seek, double-click = play.
+
+# Salin 1.0.2
 
 ## What changed in 1.0.2
 
@@ -11,6 +41,11 @@
 
 
 # Salin 1.0.1
+
+## Build speed (1.0.2, 2026-11-27)
+
+- [Claude] `Build-Salin.ps1` remembers which CMake generator built CUDA on this PC (`target\salin-cuda-generator.txt`) and goes straight to it next time. On the desktop the Visual Studio generator always fails (no CUDA Visual Studio integration) and Ninja works; before, every build tried Visual Studio first and cleaned Whisper twice, so each build compiled Whisper's CUDA code from scratch (10+ minutes). Now the Ninja-built Whisper is kept. If Ninja fails later, the marker is removed and the old order runs (Visual Studio, then Ninja, then CPU).
+- Checked on the desktop in a separate clone: first build 8.5 min (Visual Studio failed, Ninja built, marker written), second build after a source change 1.0 min, both "Backend: NVIDIA CUDA".
 
 ## What changed in 1.0.1
 

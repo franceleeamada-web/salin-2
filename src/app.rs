@@ -1,5 +1,6 @@
 use crate::audio;
 use crate::controls;
+use crate::dock::{self, DockState, PanelTab};
 use crate::engine;
 use crate::events::{TranscriptEntry, TranslationMode, UiEvent};
 use crate::guide;
@@ -9,7 +10,7 @@ use crate::settings::{self, Settings};
 use crate::theme;
 use crate::transcript;
 use crate::voiceid::{self, MatchSettings, Matcher, Store};
-use crate::voiceid_page::VoiceIdPage;
+use crate::voiceid_page::{self, VoiceIdPage};
 use eframe::egui::{self, Align, Color32, FontId, Layout, RichText, Stroke, Vec2};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,25 +21,13 @@ use std::time::{Duration, Instant};
 
 const DETECTION_LABEL: &str = "Detected from the speech; re-checked every 30 s";
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    Translate,
-    Overlay,
-    Settings,
-    /// Only while the overlay is off: the text is shown in one place only.
-    Transcript,
-    /// [Claude] 1.0.0
-    VoiceId,
-    Guide,
-}
-
-/// [Claude] 1.0.2: the widest the Translate, Overlay, Settings and Guide
-/// tabs get. In a bigger or maximized window they keep this width, at the
-/// same left edge, instead of stretching. VoiceID uses the whole window.
-const COLUMN_WIDTH: f32 = 560.0;
+/// [Claude] 1.0.3: the narrowest a column of settings gets; wider panels
+/// put the sections side by side.
+const SECTION_WIDTH: f32 = 320.0;
 
 pub struct SalinApp {
-    model_path: PathBuf,
+    /// [Claude] 1.0.5: the Whisper model chosen in Settings → Engine.
+    whisper_model: model::WhisperModel,
     model_dir: PathBuf,
     events_tx: Sender<UiEvent>,
     events_rx: Receiver<UiEvent>,
@@ -66,7 +55,8 @@ pub struct SalinApp {
     workers: Vec<JoinHandle<()>>,
     started_at: Option<Instant>,
     clipboard_notice: String,
-    tab: Tab,
+    /// [Claude] 1.0.3: the two halves and their tabs (saved in settings).
+    dock: DockState,
     panel_right: bool,
     partial: String,
     speed_ratio: Option<f32>,
@@ -95,15 +85,15 @@ pub struct SalinApp {
     voice_download_handle: Option<JoinHandle<()>>,
     voice_page: VoiceIdPage,
     guide: guide::GuideState,
-    last_tab: Tab,
+    /// [Claude] 1.0.3: the Media tab was showing last frame (it pauses when hidden).
+    media_was_shown: bool,
     /// [Claude] 1.0.2: the window as the user left it, saved in settings.
     window_size: Option<[f32; 2]>,
     window_maximized: bool,
 }
 
 impl SalinApp {
-    pub fn new(model_path: PathBuf, data_dir: PathBuf) -> Self {
-        let model_ready = model::model_is_ready(&model_path);
+    pub fn new(data_dir: PathBuf) -> Self {
         let settings_path = settings::settings_path(&data_dir);
         let (saved, settings_problem) = match settings::load(&settings_path) {
             settings::Loaded::Ok(saved) => (saved, None),
@@ -116,6 +106,8 @@ impl SalinApp {
             }
         };
         let model_dir = data_dir.join("models");
+        let whisper_model = saved.whisper_model;
+        let model_ready = whisper_model.is_ready(&model_dir);
         let voice_store_path = voiceid::store_path(&data_dir);
         let mut warning = None;
         let voice_store = match voiceid::load(&voice_store_path) {
@@ -133,6 +125,8 @@ impl SalinApp {
         let voice_model_ready = model::file_is_ready(&model::VOICEPRINT, &voice_model_path);
         let voice_settings = saved.voiceid.clone();
         let (saved_window_size, saved_window_maximized) = (saved.window_size, saved.window_maximized);
+        let mut saved_dock = saved.dock.clone();
+        saved_dock.sanitize();
         let matcher = Arc::new(RwLock::new(Matcher::new(&voice_store, &voice_settings)));
         let voice_page = VoiceIdPage::new(data_dir.clone(), voice_model_path.clone());
         let (events_tx, events_rx) = mpsc::channel();
@@ -145,7 +139,7 @@ impl SalinApp {
         languages.sort_by(|a, b| a.1.cmp(&b.1));
         Self {
             model_ready,
-            model_path,
+            whisper_model,
             model_dir,
             events_tx,
             events_rx,
@@ -161,7 +155,7 @@ impl SalinApp {
             status: if model_ready {
                 "Ready".to_owned()
             } else {
-                "Whisper Medium model needs to be installed".to_owned()
+                format!("{} needs to be installed", whisper_model.name())
             },
             last_error: settings_problem,
             detected_language: "Not detected".to_owned(),
@@ -176,7 +170,7 @@ impl SalinApp {
             workers: Vec::new(),
             started_at: None,
             clipboard_notice: String::new(),
-            tab: Tab::Translate,
+            dock: saved_dock,
             panel_right: saved.panel_right,
             partial: String::new(),
             speed_ratio: None,
@@ -206,7 +200,7 @@ impl SalinApp {
             voice_download_handle: None,
             voice_page,
             guide: guide::GuideState::default(),
-            last_tab: Tab::Translate,
+            media_was_shown: false,
             window_size: saved_window_size,
             window_maximized: saved_window_maximized,
         }
@@ -219,14 +213,14 @@ impl SalinApp {
                 UiEvent::ModelProgress { downloaded, total } => {
                     self.download_bytes = downloaded;
                     self.download_total = total;
-                    self.status = "Downloading Whisper Medium".to_owned();
+                    self.status = format!("Downloading {}", self.whisper_model.name());
                 }
                 UiEvent::ModelReady => {
-                    self.model_ready = true;
+                    self.model_ready = self.whisper_model.is_ready(&self.model_dir);
                     self.downloading = false;
                     self.download_bytes = 0;
                     self.download_total = None;
-                    self.status = "Whisper Medium installed".to_owned();
+                    self.status = format!("{} installed", self.whisper_model.name());
                     self.last_error = None;
                     self.join_finished_workers();
                 }
@@ -363,12 +357,14 @@ impl SalinApp {
         self.downloading = true;
         self.download_bytes = 0;
         self.download_total = None;
-        let path = model::model_path(&self.model_dir);
-        self.download_handle = Some(model::start_download(
-            path,
-            self.events_tx.clone(),
-            self.download_cancel.clone(),
-        ));
+        match model::start_download(self.whisper_model, self.model_dir.clone(), self.events_tx.clone(), self.download_cancel.clone()) {
+            Ok(handle) => self.download_handle = Some(handle),
+            Err(error) => {
+                self.downloading = false;
+                self.last_error = Some(format!("The model download could not start: {error}"));
+                self.status = "Model download failed".to_owned();
+            }
+        }
     }
 
     fn cancel_download(&mut self) {
@@ -395,13 +391,17 @@ impl SalinApp {
         self.detected_code = if self.mode == TranslationMode::Manual { self.manual_language.clone() } else { String::new() };
         self.detected_confidence = 0.0;
         self.starting = true;
-        self.status = "Loading Whisper Medium".to_owned();
+        self.status = format!("Loading {}", self.whisper_model.name());
         let (audio_tx, audio_rx) = mpsc::sync_channel::<Vec<f32>>(600);
         let stop = Arc::new(AtomicBool::new(false));
         self.stop_flag = Some(stop.clone());
         self.pending_audio_tx = Some(audio_tx);
 
-        let model_path = self.model_path.clone();
+        let engine_model = engine::EngineModel {
+            path: self.whisper_model.path(&self.model_dir),
+            name: self.whisper_model.name(),
+            vad_path: self.model_dir.join(model::VAD.file),
+        };
         let mode = self.mode;
         let manual = self.manual_language.clone();
         let events = self.events_tx.clone();
@@ -415,7 +415,7 @@ impl SalinApp {
             .name("salin-whisper-worker".to_owned())
             .spawn(move || {
                 if let Err(error) = engine::run_translation_worker(
-                    model_path,
+                    engine_model,
                     mode,
                     manual,
                     audio_rx,
@@ -486,42 +486,25 @@ impl SalinApp {
 
 
     /// [Claude] 1.0.0: the VoiceID page (player, timeline, cards, matching).
-    fn voiceid_tab(&mut self, ui: &mut egui::Ui) {
-        let ready = self.voice_model_ready;
-        let downloading = self.voice_downloading;
-        let (bytes, total) = (self.voice_download_bytes, self.voice_download_total);
-        let mut start_download = false;
-        let mut cancel_download = false;
-        let changed = {
-            let mut download_block = |ui: &mut egui::Ui| {
-                controls::section_title(ui, "Voiceprint model");
-                ui.label(RichText::new(format!("VoiceID needs the voiceprint model ({}). It is downloaded once and checked before use.", model::VOICEPRINT.size_label)).size(11.0));
-                if downloading {
-                    if ui.button("Cancel download").clicked() {
-                        cancel_download = true;
-                    }
-                    let fraction = total.map(|t| bytes as f32 / t.max(1) as f32).unwrap_or(0.0).clamp(0.0, 1.0);
-                    ui.add(egui::ProgressBar::new(fraction).show_percentage().animate(true));
-                } else if ui.button("Download voiceprint model").clicked() {
-                    start_download = true;
-                }
-                controls::section_divider(ui);
-            };
-            self.voice_page.show(ui, &mut self.voice_store, &mut self.voice_settings, ready, &mut download_block)
-        };
-        if start_download && !self.voice_downloading {
+    /// The voiceprint model download, shown on the People and Speakers tabs
+    /// until the model is installed.
+    fn voiceprint_download_block(&mut self, ui: &mut egui::Ui) {
+        controls::section_title(ui, "Voiceprint model");
+        ui.label(RichText::new(format!("VoiceID needs the voiceprint model ({}). It is downloaded once and checked before use.", model::VOICEPRINT.size_label)).size(11.0));
+        if self.voice_downloading {
+            if ui.button("Cancel download").clicked() {
+                self.voice_download_cancel.store(true, Ordering::Relaxed);
+            }
+            let fraction = self.voice_download_total.map(|t| self.voice_download_bytes as f32 / t.max(1) as f32).unwrap_or(0.0).clamp(0.0, 1.0);
+            ui.add(egui::ProgressBar::new(fraction).show_percentage().animate(true));
+        } else if ui.button("Download voiceprint model").clicked() {
             self.voice_download_cancel = Arc::new(AtomicBool::new(false));
             self.voice_downloading = true;
             self.voice_download_bytes = 0;
             self.voice_download_total = None;
             self.voice_download_handle = Some(model::start_voiceprint_download(self.voice_model_path.clone(), self.events_tx.clone(), self.voice_download_cancel.clone()));
         }
-        if cancel_download {
-            self.voice_download_cancel.store(true, Ordering::Relaxed);
-        }
-        if changed {
-            self.save_voice_store();
-        }
+        controls::section_divider(ui);
     }
 
     fn save_voice_store(&mut self) {
@@ -539,19 +522,17 @@ impl SalinApp {
         self.matcher_settings = self.voice_settings.clone();
     }
 
-    /// [Claude] 1.0.2: leaving the VoiceID tab pauses its player. The
-    /// window is never resized for a tab; every tab fits whatever size the
-    /// user gives the window.
-    fn leave_voiceid_tab(&mut self) {
-        if self.tab == self.last_tab {
-            return;
-        }
-        if self.last_tab == Tab::VoiceId && !self.voice_page.player.is_paused() {
+    /// [Claude] 1.0.3: hiding the Media tab (another tab in front, or the
+    /// other half filling the window) pauses its player. The window is never
+    /// resized for a tab.
+    fn pause_hidden_media(&mut self) {
+        let shown = self.dock.is_shown(PanelTab::Media);
+        if self.media_was_shown && !shown && !self.voice_page.player.is_paused() {
             if let Err(error) = self.voice_page.player.pause() {
                 self.warning = Some(format!("The VoiceID player could not be paused: {error}"));
             }
         }
-        self.last_tab = self.tab;
+        self.media_was_shown = shown;
     }
 
     /// [Claude] 1.0.2: remembers the window size (while not maximized or
@@ -616,88 +597,123 @@ impl SalinApp {
             });
     }
 
+    /// [Claude] 1.0.3: the two halves (Lalim-style dock with two panels) under
+    /// any error or warning.
     fn show_main(&mut self, ctx: &egui::Context) {
-        let overlay_on = self.overlay_enabled();
-        if overlay_on && self.tab == Tab::Transcript {
-            self.tab = Tab::Translate;
-        }
-        egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(theme::panel_fill()).inner_margin(egui::Margin::same(8.0)))
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    let mut tabs = vec![(Tab::Translate, "Translate"), (Tab::Overlay, "Overlay"), (Tab::VoiceId, "VoiceID"), (Tab::Settings, "Settings")];
-                    if !overlay_on {
-                        tabs.push((Tab::Transcript, "Transcript"));
-                    }
-                    tabs.push((Tab::Guide, "Guide"));
-                    for (tab, name) in tabs {
-                        if ui.selectable_label(self.tab == tab, name).clicked() {
-                            self.tab = tab;
-                        }
-                    }
+        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::panel_fill())).show(ctx, |ui| {
+            if self.last_error.is_some() || self.warning.is_some() {
+                ui.add_space(4.0);
+                egui::Frame::none().inner_margin(egui::Margin::symmetric(8.0, 0.0)).show(ui, |ui| {
+                    self.banners(ui);
                 });
-                ui.separator();
-                if let Some(error) = self.last_error.clone() {
-                    egui::Frame::none()
-                        .fill(Color32::from_rgb(56, 34, 35))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(125, 67, 68)))
-                        .inner_margin(egui::Margin::same(6.0))
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(&error).size(11.0).color(Color32::from_rgb(238, 164, 156)));
-                                if ui.small_button("×").on_hover_text("Dismiss").clicked() {
-                                    self.last_error = None;
-                                }
-                            });
-                        });
-                    ui.add_space(4.0);
-                }
-                if let Some(warning) = self.warning.clone() {
-                    egui::Frame::none()
-                        .fill(Color32::from_rgb(52, 44, 30))
-                        .stroke(Stroke::new(1.0_f32, Color32::from_rgb(122, 98, 58)))
-                        .inner_margin(egui::Margin::same(6.0))
-                        .show(ui, |ui| {
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new(&warning).size(11.0).color(Color32::from_rgb(232, 196, 136)));
-                                if ui.small_button("×").on_hover_text("Dismiss").clicked() {
-                                    self.warning = None;
-                                }
-                            });
-                        });
-                    ui.add_space(4.0);
-                }
-                if self.tab == Tab::Transcript {
-                    self.transcript_tab(ui);
-                    return;
-                }
-                if self.tab == Tab::VoiceId {
-                    self.voiceid_tab(ui);
-                    return;
-                }
-                egui::ScrollArea::vertical()
-                    .id_salt(("salin_tab_scroll", self.tab as u8))
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let width = ui.available_width().min(COLUMN_WIDTH);
-                        ui.vertical(|ui| {
-                            ui.set_max_width(width);
-                            match self.tab {
-                                Tab::Translate => self.translate_tab(ui),
-                                Tab::Overlay => self.overlay_tab(ui),
-                                Tab::Settings => self.settings_tab(ui),
-                                Tab::Guide => guide::show(ui, &mut self.guide),
-                                Tab::Transcript | Tab::VoiceId => {}
-                            }
-                        });
+            }
+            let area = ui.available_rect_before_wrap();
+            let overlay_on = self.overlay_enabled();
+            let hidden = move |t: PanelTab| t == PanelTab::Transcript && overlay_on;
+            let mut layout = std::mem::take(&mut self.dock);
+            let moved = dock::dock_ui(ui, &mut layout, area, &hidden, &mut |ui, t, body| self.tab_contents(ui, t, body));
+            self.dock = layout;
+            if moved {
+                self.dock.sanitize();
+            }
+            ui.allocate_rect(area, egui::Sense::hover());
+        });
+    }
+
+    fn banners(&mut self, ui: &mut egui::Ui) {
+        if let Some(error) = self.last_error.clone() {
+            egui::Frame::none()
+                .fill(Color32::from_rgb(56, 34, 35))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(125, 67, 68)))
+                .inner_margin(egui::Margin::same(6.0))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(&error).size(11.0).color(Color32::from_rgb(238, 164, 156)));
+                        if ui.small_button("×").on_hover_text("Dismiss").clicked() {
+                            self.last_error = None;
+                        }
                     });
-            });
+                });
+            ui.add_space(4.0);
+        }
+        if let Some(warning) = self.warning.clone() {
+            egui::Frame::none()
+                .fill(Color32::from_rgb(52, 44, 30))
+                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(122, 98, 58)))
+                .inner_margin(egui::Margin::same(6.0))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new(&warning).size(11.0).color(Color32::from_rgb(232, 196, 136)));
+                        if ui.small_button("×").on_hover_text("Dismiss").clicked() {
+                            self.warning = None;
+                        }
+                    });
+                });
+            ui.add_space(4.0);
+        }
+    }
+
+    /// A scrolling page inside a half (lists and settings), with a margin.
+    fn dock_page(&mut self, ui: &mut egui::Ui, t: PanelTab, body: egui::Rect, add: impl FnOnce(&mut Self, &mut egui::Ui)) {
+        let inner = body.shrink2(Vec2::new(10.0, 6.0));
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt(("salin_dock_scroll", t))
+                .auto_shrink([false, false])
+                .drag_to_scroll(false)
+                .show(ui, |ui| {
+                    ui.set_max_width(inner.width() - 6.0);
+                    add(self, ui);
+                });
+        });
+    }
+
+    /// [Claude] 1.0.3: what each tab shows.
+    fn tab_contents(&mut self, ui: &mut egui::Ui, t: PanelTab, body: egui::Rect) {
+        let mut changed = false;
+        match t {
+            PanelTab::Media => {
+                changed |= self.voice_page.media_tab(ui, &mut self.voice_store, &self.voice_settings, self.voice_model_ready);
+            }
+            PanelTab::People => self.dock_page(ui, t, body, |app, ui| {
+                if !app.voice_model_ready {
+                    app.voiceprint_download_block(ui);
+                }
+                changed |= app.voice_page.people_tab(ui, &mut app.voice_store, &app.voice_settings, app.voice_model_ready);
+            }),
+            PanelTab::Speakers => self.dock_page(ui, t, body, |app, ui| {
+                if !app.voice_model_ready {
+                    app.voiceprint_download_block(ui);
+                }
+                changed |= app.voice_page.speakers_tab(ui, &mut app.voice_store, &mut app.voice_settings, app.voice_model_ready);
+            }),
+            PanelTab::Map => self.dock_page(ui, t, body, |app, ui| {
+                changed |= app.voice_page.map_tab(ui, &mut app.voice_store, &app.voice_settings);
+            }),
+            PanelTab::Matching => self.dock_page(ui, t, body, |app, ui| {
+                app.voice_page.matching_tab(ui, &app.voice_store, &mut app.voice_settings);
+            }),
+            PanelTab::Translate => self.dock_page(ui, t, body, |app, ui| app.translate_tab(ui)),
+            PanelTab::Overlay => self.dock_page(ui, t, body, |app, ui| app.overlay_tab(ui)),
+            PanelTab::Settings => self.dock_page(ui, t, body, |app, ui| app.settings_tab(ui)),
+            PanelTab::Transcript => {
+                let inner = body.shrink2(Vec2::new(10.0, 6.0));
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| self.transcript_tab(ui));
+            }
+            PanelTab::Guide => {
+                let inner = body.shrink2(Vec2::new(10.0, 6.0));
+                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| guide::show_tab(ui, &mut self.guide));
+            }
+        }
+        if changed {
+            self.save_voice_store();
+        }
     }
 
     fn model_download_block(&mut self, ui: &mut egui::Ui) {
         controls::section_title(ui, "Speech model");
-        ui.label(RichText::new(format!("Whisper Medium is not installed ({}).", model::MODEL_SIZE_LABEL)).size(11.0));
+        let missing: Vec<String> = self.whisper_model.missing(&self.model_dir).iter().map(|m| format!("{} ({})", m.name, m.size_label)).collect();
+        ui.label(RichText::new(format!("Not installed yet: {}.", missing.join(" and "))).size(11.0));
         ui.horizontal(|ui| {
             if !self.downloading {
                 if ui.button("Download model").clicked() {
@@ -715,61 +731,69 @@ impl SalinApp {
         controls::section_divider(ui);
     }
 
+    /// [Claude] 1.0.3: its sections sit side by side when the panel is wide.
     fn translate_tab(&mut self, ui: &mut egui::Ui) {
         if !self.model_ready {
             self.model_download_block(ui);
         }
-        controls::section_title(ui, "Translate");
-        let modes = vec![
-            (TranslationMode::AutoNonEnglish, "Automatic".to_owned()),
-            (TranslationMode::AlwaysEnglish, "Always English".to_owned()),
-            (TranslationMode::Manual, "Manual language".to_owned()),
-        ];
-        controls::dropdown_row(ui, "salin_mode", "Mode", "Automatic detects the language; Manual uses the language you pick.", &mut self.mode, &modes);
-        if self.mode == TranslationMode::Manual {
-            let languages: Vec<(String, String)> = self.languages.iter().map(|(code, name)| (code.clone(), format!("{name} ({code})"))).collect();
-            controls::dropdown_row(ui, "salin_language", "Language", "The language being spoken.", &mut self.manual_language, &languages);
-        }
-        ui.horizontal(|ui| {
-            ui.label("Output");
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new("English").color(theme::accent()).strong());
-            });
+        controls::flow_sections(ui, "salin_translate", 3, SECTION_WIDTH, |ui, i| match i {
+            0 => {
+                controls::section_title(ui, "Translate");
+                let modes = vec![
+                    (TranslationMode::AutoNonEnglish, "Automatic".to_owned()),
+                    (TranslationMode::AlwaysEnglish, "Always English".to_owned()),
+                    (TranslationMode::Manual, "Manual language".to_owned()),
+                ];
+                controls::dropdown_row(ui, "salin_mode", "Mode", "Automatic detects the language; Manual uses the language you pick.", &mut self.mode, &modes);
+                if self.mode == TranslationMode::Manual {
+                    let languages: Vec<(String, String)> = self.languages.iter().map(|(code, name)| (code.clone(), format!("{name} ({code})"))).collect();
+                    controls::dropdown_row(ui, "salin_language", "Language", "The language being spoken.", &mut self.manual_language, &languages);
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Output");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(RichText::new("English").color(theme::accent()).strong());
+                    });
+                });
+            }
+            1 => {
+                controls::section_title(ui, "Detected language");
+                ui.label(RichText::new(if self.detected_code.is_empty() {
+                    self.detected_language.clone()
+                } else {
+                    format!("{} ({})", title_case(&self.detected_language), self.detected_code)
+                }).strong());
+                if self.mode != TranslationMode::Manual {
+                    ui.label(RichText::new(DETECTION_LABEL).size(10.0).color(theme::muted()));
+                }
+            }
+            _ => {
+                controls::section_title(ui, "Speaker names (VoiceID)");
+                ui.checkbox(&mut self.voice_settings.enabled, "Name who is speaking").on_hover_text("Adds the VoiceID name to each line. Set people up in the People tab.");
+                let mut collections: Vec<(Option<u64>, String)> = vec![(None, "All VoiceIDs".to_owned())];
+                collections.extend(self.voice_store.collections.iter().map(|c| (Some(c.id), c.name.clone())));
+                controls::dropdown_row(ui, "salin_translate_collection", "Use", "Only these people are matched. Pick the group you are watching.", &mut self.voice_settings.collection, &collections);
+                let in_use = Matcher::new(&self.voice_store, &self.voice_settings).card_count();
+                let note = if !self.voice_model_ready {
+                    "Open the People tab to download the voiceprint model and add people.".to_owned()
+                } else if in_use == 0 {
+                    "No VoiceIDs with clips yet: add people in the People tab.".to_owned()
+                } else {
+                    format!("{in_use} VoiceID{} in use. Changes apply to the next line.", if in_use == 1 { "" } else { "s" })
+                };
+                ui.label(RichText::new(note).size(10.0).color(theme::muted()));
+                if self.overlay_enabled() {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format!(
+                        "Subtitles are shown in the overlay. {} lines so far; Copy, TXT and SRT export them.",
+                        self.entries.len()
+                    )).size(10.0).color(theme::muted()));
+                }
+            }
         });
-        controls::section_divider(ui);
-        controls::section_title(ui, "Detected language");
-        ui.label(RichText::new(if self.detected_code.is_empty() {
-            self.detected_language.clone()
-        } else {
-            format!("{} ({})", title_case(&self.detected_language), self.detected_code)
-        }).strong());
-        if self.mode != TranslationMode::Manual {
-            ui.label(RichText::new(DETECTION_LABEL).size(10.0).color(theme::muted()));
-        }
-        controls::section_divider(ui);
-        controls::section_title(ui, "Speaker names (VoiceID)");
-        ui.checkbox(&mut self.voice_settings.enabled, "Name who is speaking").on_hover_text("Adds the VoiceID name to each line. Set people up in the VoiceID tab.");
-        let mut collections: Vec<(Option<u64>, String)> = vec![(None, "All VoiceIDs".to_owned())];
-        collections.extend(self.voice_store.collections.iter().map(|c| (Some(c.id), c.name.clone())));
-        controls::dropdown_row(ui, "salin_translate_collection", "Use", "Only these people are matched. Pick the group you are watching.", &mut self.voice_settings.collection, &collections);
-        let in_use = Matcher::new(&self.voice_store, &self.voice_settings).card_count();
-        let note = if !self.voice_model_ready {
-            "Open the VoiceID tab to download the voiceprint model and add people.".to_owned()
-        } else if in_use == 0 {
-            "No VoiceIDs with clips yet: add people in the VoiceID tab.".to_owned()
-        } else {
-            format!("{in_use} VoiceID{} in use. Changes apply to the next line.", if in_use == 1 { "" } else { "s" })
-        };
-        ui.label(RichText::new(note).size(10.0).color(theme::muted()));
-        if self.overlay_enabled() {
-            controls::section_divider(ui);
-            ui.label(RichText::new(format!(
-                "Subtitles are shown in the overlay. {} lines so far; Copy, TXT and SRT export them.",
-                self.entries.len()
-            )).size(10.0).color(theme::muted()));
-        }
     }
 
+    /// [Claude] 1.0.3: its sections sit side by side when the panel is wide.
     fn overlay_tab(&mut self, ui: &mut egui::Ui) {
         let (mut s, families) = match self.overlay.lock() {
             Ok(overlay) => (overlay.settings.clone(), overlay.font_families.clone()),
@@ -777,60 +801,66 @@ impl SalinApp {
         };
         let before = s.clone();
         let d = OverlaySettings::default();
-
-        controls::section_title(ui, "Overlay");
-        ui.checkbox(&mut s.enabled, "Show subtitles over other windows");
-        ui.add_enabled_ui(s.enabled, |ui| {
-            ui.checkbox(&mut s.locked, "Lock position (clicks pass through)");
-            ui.checkbox(&mut s.show_live_line, "Show the line being spoken");
-            ui.label(RichText::new("Unlocked: drag the overlay to move it, drag its edges to resize. A small overlay shrinks the text.").size(10.0).color(theme::muted()));
-            controls::slider_percent(ui, &mut s.opacity, "Opacity", "Fades the whole overlay.", d.opacity);
-            if s.opacity < 0.05 {
-                s.opacity = 0.05;
+        controls::flow_sections(ui, "salin_overlay", 5, SECTION_WIDTH, |ui, i| {
+            if i == 0 {
+                controls::section_title(ui, "Overlay");
+                ui.checkbox(&mut s.enabled, "Show subtitles over other windows");
+                ui.add_enabled_ui(s.enabled, |ui| {
+                    ui.checkbox(&mut s.locked, "Lock position (clicks pass through)");
+                    ui.checkbox(&mut s.show_live_line, "Show the line being spoken");
+                    ui.label(RichText::new("Unlocked: drag the overlay to move it, drag its edges to resize. A small overlay shrinks the text.").size(10.0).color(theme::muted()));
+                    controls::slider_percent(ui, &mut s.opacity, "Opacity", "Fades the whole overlay.", d.opacity);
+                    if s.opacity < 0.05 {
+                        s.opacity = 0.05;
+                    }
+                });
+                return;
             }
-
-            controls::section_divider(ui);
-            controls::section_title(ui, "Text");
-            let mut fonts: Vec<(String, String)> = families.iter().map(|f| (f.clone(), f.clone())).collect();
-            if !fonts.iter().any(|(f, _)| *f == s.font_family) {
-                fonts.insert(0, (s.font_family.clone(), s.font_family.clone()));
-            }
-            controls::dropdown_row(ui, "salin_font", "Font", "Any font installed in Windows.", &mut s.font_family, &fonts);
-            controls::slider_f32(ui, &mut s.text_size, 12.0..=96.0, 1.0, "Size", " pt", "Text size. A small overlay shrinks it to fit.", d.text_size);
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut s.bold, "Bold");
-                ui.checkbox(&mut s.italic, "Italic");
+            ui.add_enabled_ui(s.enabled, |ui| match i {
+                1 => {
+                    controls::section_title(ui, "Text");
+                    let mut fonts: Vec<(String, String)> = families.iter().map(|f| (f.clone(), f.clone())).collect();
+                    if !fonts.iter().any(|(f, _)| *f == s.font_family) {
+                        fonts.insert(0, (s.font_family.clone(), s.font_family.clone()));
+                    }
+                    controls::dropdown_row(ui, "salin_font", "Font", "Any font installed in Windows.", &mut s.font_family, &fonts);
+                    controls::slider_f32(ui, &mut s.text_size, 12.0..=96.0, 1.0, "Size", " pt", "Text size. A small overlay shrinks it to fit.", d.text_size);
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut s.bold, "Bold");
+                        ui.checkbox(&mut s.italic, "Italic");
+                    });
+                    let aligns = vec![(TextAlign::Left, "Left".to_owned()), (TextAlign::Center, "Centre".to_owned()), (TextAlign::Right, "Right".to_owned())];
+                    controls::dropdown_row(ui, "salin_align", "Align", "Where lines sit across the overlay.", &mut s.align, &aligns);
+                    controls::color_row(ui, "Colour", "Text colour.", &mut s.text_color, d.text_color);
+                    controls::slider_percent(ui, &mut s.text_alpha, "Text opacity", "0 % is invisible text.", d.text_alpha);
+                    controls::color_row(ui, "Live line", "Colour of the line still being spoken.", &mut s.live_color, d.live_color);
+                }
+                2 => {
+                    controls::section_title(ui, "Background");
+                    let styles = vec![
+                        (BackgroundStyle::PerLine, "Box per line".to_owned()),
+                        (BackgroundStyle::Block, "One box".to_owned()),
+                        (BackgroundStyle::None, "None".to_owned()),
+                    ];
+                    controls::dropdown_row(ui, "salin_background", "Style", "A box behind each line, one behind all lines, or none.", &mut s.background, &styles);
+                    controls::color_row(ui, "Colour", "Background colour.", &mut s.background_color, d.background_color);
+                    controls::slider_percent(ui, &mut s.background_alpha, "Opacity", "0 % is a fully see-through background.", d.background_alpha);
+                }
+                3 => {
+                    controls::section_title(ui, "Outline and shadow");
+                    controls::slider_f32(ui, &mut s.outline_width, 0.0..=8.0, 0.5, "Outline", " px", "Thickness of the edge around the letters; 0 turns it off.", d.outline_width);
+                    controls::color_row(ui, "Outline colour", "Colour of the edge around the letters.", &mut s.outline_color, d.outline_color);
+                    controls::slider_percent(ui, &mut s.outline_alpha, "Outline opacity", "", d.outline_alpha);
+                    controls::color_row(ui, "Shadow colour", "Colour of the drop shadow.", &mut s.shadow_color, d.shadow_color);
+                    controls::slider_percent(ui, &mut s.shadow_alpha, "Shadow", "Drop shadow opacity; 0 % turns it off.", d.shadow_alpha);
+                }
+                _ => {
+                    controls::section_title(ui, "Lines");
+                    controls::slider_u32(ui, &mut s.max_lines, 1..=6, 1, "Lines", "", "How many finished lines are shown.", d.max_lines);
+                    controls::slider_f32(ui, &mut s.hold_seconds, 2.0..=20.0, 1.0, "Keep for", " s", "How long a line stays on screen.", d.hold_seconds);
+                    controls::slider_f32(ui, &mut s.line_spacing, 0.0..=30.0, 1.0, "Line gap", " px", "Space between lines.", d.line_spacing);
+                }
             });
-            let aligns = vec![(TextAlign::Left, "Left".to_owned()), (TextAlign::Center, "Centre".to_owned()), (TextAlign::Right, "Right".to_owned())];
-            controls::dropdown_row(ui, "salin_align", "Align", "Where lines sit across the overlay.", &mut s.align, &aligns);
-            controls::color_row(ui, "Colour", "Text colour.", &mut s.text_color, d.text_color);
-            controls::slider_percent(ui, &mut s.text_alpha, "Text opacity", "0 % is invisible text.", d.text_alpha);
-            controls::color_row(ui, "Live line", "Colour of the line still being spoken.", &mut s.live_color, d.live_color);
-
-            controls::section_divider(ui);
-            controls::section_title(ui, "Background");
-            let styles = vec![
-                (BackgroundStyle::PerLine, "Box per line".to_owned()),
-                (BackgroundStyle::Block, "One box".to_owned()),
-                (BackgroundStyle::None, "None".to_owned()),
-            ];
-            controls::dropdown_row(ui, "salin_background", "Style", "A box behind each line, one behind all lines, or none.", &mut s.background, &styles);
-            controls::color_row(ui, "Colour", "Background colour.", &mut s.background_color, d.background_color);
-            controls::slider_percent(ui, &mut s.background_alpha, "Opacity", "0 % is a fully see-through background.", d.background_alpha);
-
-            controls::section_divider(ui);
-            controls::section_title(ui, "Outline and shadow");
-            controls::slider_f32(ui, &mut s.outline_width, 0.0..=8.0, 0.5, "Outline", " px", "Thickness of the edge around the letters; 0 turns it off.", d.outline_width);
-            controls::color_row(ui, "Outline colour", "Colour of the edge around the letters.", &mut s.outline_color, d.outline_color);
-            controls::slider_percent(ui, &mut s.outline_alpha, "Outline opacity", "", d.outline_alpha);
-            controls::color_row(ui, "Shadow colour", "Colour of the drop shadow.", &mut s.shadow_color, d.shadow_color);
-            controls::slider_percent(ui, &mut s.shadow_alpha, "Shadow", "Drop shadow opacity; 0 % turns it off.", d.shadow_alpha);
-
-            controls::section_divider(ui);
-            controls::section_title(ui, "Lines");
-            controls::slider_u32(ui, &mut s.max_lines, 1..=6, 1, "Lines", "", "How many finished lines are shown.", d.max_lines);
-            controls::slider_f32(ui, &mut s.hold_seconds, 2.0..=20.0, 1.0, "Keep for", " s", "How long a line stays on screen.", d.hold_seconds);
-            controls::slider_f32(ui, &mut s.line_spacing, 0.0..=30.0, 1.0, "Line gap", " px", "Space between lines.", d.line_spacing);
         });
 
         if s != before {
@@ -840,6 +870,7 @@ impl SalinApp {
         }
     }
 
+    /// [Claude] 1.0.3: its sections sit side by side when the panel is wide.
     fn settings_tab(&mut self, ui: &mut egui::Ui) {
         let row = |ui: &mut egui::Ui, name: &str, value: &str| {
             ui.horizontal(|ui| {
@@ -849,29 +880,58 @@ impl SalinApp {
                 });
             });
         };
-        controls::section_title(ui, "Audio");
-        row(ui, "Source", "System output");
-        row(ui, "Capture", "All PC audio");
-        controls::section_divider(ui);
-        controls::section_title(ui, "Engine");
-        row(ui, "Model", "Whisper Medium");
-        let backend = if self.running || self.starting { self.backend.clone() } else { "Auto".to_owned() };
-        row(ui, "Device", &backend);
-        row(ui, "Model file", if self.model_ready { "Installed" } else { "Not installed" });
-        row(ui, "VoiceID model", if self.voice_model_ready { "Installed (runs on the CPU)" } else { "Not installed" });
-        // [Claude] 1.0.1: Find speakers and voice isolation models.
-        row(ui, "Speaker finding", if self.voice_page.finder.segmentation_ready() { "Installed (runs on the CPU)" } else { "Not installed (VoiceID → Speakers)" });
-        row(ui, "Voice isolation", if self.voice_page.finder.isolation_ready() { "Installed (runs on the CPU)" } else { "Not installed (VoiceID → Speakers)" });
-        let cards = self.voice_store.cards.len();
-        row(ui, "VoiceIDs", &format!("{cards} card{}, {} collection{}", if cards == 1 { "" } else { "s" }, self.voice_store.collections.len(), if self.voice_store.collections.len() == 1 { "" } else { "s" }));
+        let mut kinds = vec![0, 1];
         if !self.model_ready {
-            controls::section_divider(ui);
-            self.model_download_block(ui);
+            kinds.push(2);
         }
-        controls::section_divider(ui);
-        ui.label(RichText::new("Local processing · No cloud API").size(10.0).color(theme::muted()));
-        ui.label(RichText::new("Audio is processed on this PC and is not uploaded.").size(10.0).color(theme::muted()));
-        ui.label(RichText::new(concat!("SALIN ", env!("CARGO_PKG_VERSION"), " · WINDOWS")).size(9.0).color(theme::muted()));
+        kinds.push(3);
+        controls::flow_sections(ui, "salin_settings", kinds.len(), SECTION_WIDTH, |ui, i| match kinds[i] {
+            0 => {
+                controls::section_title(ui, "Audio");
+                row(ui, "Source", "System output");
+                row(ui, "Capture", "All PC audio");
+            }
+            1 => {
+                controls::section_title(ui, "Engine");
+                // [Claude] 1.0.5: the model list.
+                let mut choice = self.whisper_model;
+                let choices: Vec<(model::WhisperModel, String)> = model::WhisperModel::ALL.iter().map(|m| (*m, m.choice_label())).collect();
+                ui.add_enabled_ui(!self.downloading, |ui| {
+                    controls::dropdown_row(ui, "salin_whisper_model", "Model", "Large models translate better and need an NVIDIA GPU to keep up. Each model is its own download; switching back does not download again.", &mut choice, &choices);
+                });
+                if choice != self.whisper_model {
+                    self.whisper_model = choice;
+                    self.model_ready = choice.is_ready(&self.model_dir);
+                    if !self.running && !self.starting {
+                        self.status = if self.model_ready { "Ready".to_owned() } else { format!("{} needs to be installed", choice.name()) };
+                    }
+                }
+                if self.running || self.starting {
+                    ui.label(RichText::new("A new model is used the next time you press Start.").size(10.0).color(theme::muted()));
+                }
+                let backend = if self.running || self.starting { self.backend.clone() } else { "Auto".to_owned() };
+                row(ui, "Device", &backend);
+                row(ui, "Model file", if self.model_ready { "Installed" } else { "Not installed" });
+                row(ui, "VoiceID model", if self.voice_model_ready { "Installed (runs on the CPU)" } else { "Not installed" });
+                // [Claude] 1.0.1: Find speakers and voice isolation models.
+                row(ui, "Speaker finding", if self.voice_page.finder.segmentation_ready() { "Installed (runs on the CPU)" } else { "Not installed (Speakers tab)" });
+                row(ui, "Voice isolation", if self.voice_page.finder.isolation_ready() { "Installed (runs on the CPU)" } else { "Not installed (Speakers tab)" });
+                let cards = self.voice_store.cards.len();
+                row(ui, "VoiceIDs", &format!("{cards} card{}, {} collection{}", if cards == 1 { "" } else { "s" }, self.voice_store.collections.len(), if self.voice_store.collections.len() == 1 { "" } else { "s" }));
+            }
+            2 => self.model_download_block(ui),
+            _ => {
+                controls::section_title(ui, "Layout");
+                ui.label(RichText::new("Drag a tab to the other half, or right-click it to move it. Double-click a tab to let its half fill the window. Closed tabs wait in the + menu.").size(10.0).color(theme::muted()));
+                if ui.button("Reset layout").on_hover_text("Media on the left, everything else on the right, as Salin starts.").clicked() {
+                    self.dock = DockState::default();
+                }
+                ui.add_space(6.0);
+                ui.label(RichText::new("Local processing · No cloud API").size(10.0).color(theme::muted()));
+                ui.label(RichText::new("Audio is processed on this PC and is not uploaded.").size(10.0).color(theme::muted()));
+                ui.label(RichText::new(concat!("SALIN ", env!("CARGO_PKG_VERSION"), " · WINDOWS")).size(9.0).color(theme::muted()));
+            }
+        });
     }
 
     fn transcript_tab(&mut self, ui: &mut egui::Ui) {
@@ -939,8 +999,10 @@ impl SalinApp {
             overlay_position: position.or(self.saved_settings.overlay_position),
             overlay_size: size.or(self.saved_settings.overlay_size),
             voiceid: self.voice_settings.clone(),
+            whisper_model: self.whisper_model,
             window_size: self.window_size,
             window_maximized: self.window_maximized,
+            dock: self.dock.clone(),
         }
     }
 
@@ -1030,8 +1092,19 @@ impl eframe::App for SalinApp {
         self.join_finished_workers();
         self.show_top_bar(ctx);
         self.show_bottom_bar(ctx);
+        // [Claude] 1.0.3: the VoiceID work and keys run whichever tabs show.
+        let keys = voiceid_page::Keys { media: self.dock.is_shown(PanelTab::Media), people: self.dock.is_shown(PanelTab::People) };
+        if self.voice_page.tick(ctx, &mut self.voice_store, &mut self.voice_settings, keys) {
+            self.save_voice_store();
+        }
         self.show_main(ctx);
-        self.leave_voiceid_tab();
+        if std::mem::take(&mut self.voice_page.show_speakers) {
+            self.dock.reveal(PanelTab::Speakers);
+        }
+        if std::mem::take(&mut self.voice_page.show_people) {
+            self.dock.reveal(PanelTab::People);
+        }
+        self.pause_hidden_media();
         self.track_window(ctx);
         if self.voice_settings != self.matcher_settings {
             self.rebuild_matcher();
@@ -1074,4 +1147,49 @@ fn format_bytes(value: u64) -> String {
 fn elapsed_label(value: Duration) -> String {
     let seconds = value.as_secs();
     format!("{:02}:{:02}:{:02}", seconds / 3600, (seconds % 3600) / 60, seconds % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// [Claude] 1.0.3: the whole window off screen: every tab at the front of
+    /// each panel in turn (1.0.4: both quarters, then the half; with the half
+    /// on the left and on the right), at a desktop, a maximized and the
+    /// smallest window. Nothing panics and nothing is wider than the window.
+    #[test]
+    fn every_tab_draws_in_both_halves_headless() {
+        let dir = std::env::temp_dir().join(format!("salin-app-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("models")).unwrap();
+        let mut app = SalinApp::new(dir.clone());
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut time = 0.0;
+        for (half, half_right) in [(1, false), (2, false), (0, false), (2, true), (0, true)] {
+            app.dock.half_right = half_right;
+            for tab in dock::ALL_TABS {
+                app.dock.move_to(tab, half, None);
+                for size in [Vec2::new(1280.0, 800.0), Vec2::new(1920.0, 1080.0), Vec2::new(760.0, 480.0)] {
+                    for frame in 0..3 {
+                        time += 0.05;
+                        let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), time: Some(time), ..Default::default() };
+                        let output = ctx.run(input, |ctx| {
+                            app.show_top_bar(ctx);
+                            app.show_bottom_bar(ctx);
+                            app.show_main(ctx);
+                        });
+                        let _ = output;
+                        // used_rect is the frame before's, so look after the first.
+                        let used = ctx.used_rect();
+                        if frame > 0 && used.right().is_finite() {
+                            assert!(used.right() <= size.x + 1.0, "{tab:?} in half {half} at {size:?} reaches {}", used.right());
+                        }
+                    }
+                }
+            }
+        }
+        app.dock = DockState::default();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

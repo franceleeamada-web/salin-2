@@ -56,19 +56,62 @@ fn inline(text: &str, size: f32, base: Color32) -> LayoutJob {
     job
 }
 
-pub fn show(ui: &mut egui::Ui, state: &mut GuideState) {
-    let text_color = ui.visuals().text_color();
-    let list = sections();
+/// [Claude] 1.0.3: the Guide tab. In a wide panel the contents sit in a
+/// column beside the text (the text keeps a readable line length); in a
+/// narrow one they sit above it.
+pub fn show_tab(ui: &mut egui::Ui, state: &mut GuideState) {
+    const CONTENTS: f32 = 190.0;
+    const TEXT_MAX: f32 = 820.0;
+    let width = ui.available_width();
+    if width < 620.0 {
+        egui::ScrollArea::vertical().id_salt("salin_guide_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_max_width(width - 6.0);
+            contents_row(ui, state);
+            show(ui, state);
+        });
+        return;
+    }
+    let height = ui.available_height();
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = 14.0;
+        ui.allocate_ui_with_layout(egui::vec2(CONTENTS, height), egui::Layout::top_down(egui::Align::Min), |ui| {
+            egui::ScrollArea::vertical().id_salt("salin_guide_contents").auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_width(CONTENTS - 6.0);
+                ui.label(RichText::new("Contents").size(11.0).strong().color(theme::muted()));
+                ui.add_space(2.0);
+                for name in sections() {
+                    if ui.selectable_label(false, RichText::new(&name).size(12.0)).clicked() {
+                        state.scroll_to = Some(name);
+                    }
+                }
+            });
+        });
+        let text_width = (width - CONTENTS - 14.0).min(TEXT_MAX);
+        ui.allocate_ui_with_layout(egui::vec2(text_width, height), egui::Layout::top_down(egui::Align::Min), |ui| {
+            egui::ScrollArea::vertical().id_salt("salin_guide_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_max_width(text_width - 8.0);
+                show(ui, state);
+            });
+        });
+    });
+}
+
+fn contents_row(ui: &mut egui::Ui, state: &mut GuideState) {
     ui.label(RichText::new("Contents").size(11.0).strong().color(theme::muted()));
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 8.0;
-        for name in &list {
-            if ui.link(RichText::new(name).size(11.0)).clicked() {
-                state.scroll_to = Some(name.clone());
+        for name in sections() {
+            if ui.link(RichText::new(&name).size(11.0)).clicked() {
+                state.scroll_to = Some(name);
             }
         }
     });
     ui.add_space(4.0);
+}
+
+/// The guide's text.
+pub fn show(ui: &mut egui::Ui, state: &mut GuideState) {
+    let text_color = ui.visuals().text_color();
     let width = ui.available_width();
     let mut in_list = false;
     for raw in TEXT.lines() {
@@ -143,7 +186,7 @@ mod tests {
     #[test]
     fn guide_has_the_main_sections() {
         let list = sections();
-        for wanted in ["Getting started", "Translate", "Overlay", "VoiceID", "Settings", "Troubleshooting"] {
+        for wanted in ["Getting started", "Translate", "Overlay", "Speech model", "VoiceID", "Settings", "Troubleshooting"] {
             assert!(list.iter().any(|s| s == wanted), "missing section {wanted}");
         }
     }

@@ -1,8 +1,32 @@
-# Salin 1.0.1
+# Salin 1.0.5
 
 A standalone Windows desktop app that listens to PC playback audio (YouTube, videos, anything your PC plays) and shows live English subtitles over your screen, translated locally. With VoiceID, each line can start with the name of the person speaking.
 
 **Full user guide:** [GUIDE.md](GUIDE.md), also built into the app (Guide tab). It covers every feature and grows with each new one.
+
+## 1.0.5: better translation, fewer made-up lines
+
+- **Pick the speech model** in Settings → Engine: **Whisper Medium** (as before), **Whisper Large-v2** (best translation into English; recommended with an NVIDIA graphics card) or **Whisper Large-v3**. Each is its own checked download, used from the next Start.
+- **Speech detector** (Silero VAD, about 2.3 MB, downloaded with the model): lines start and end on real speech instead of loudness, so music and noise are no longer sent to Whisper, quiet words are kept and lines break at real pauses. Salin falls back to loudness, and says so, if it can't be used.
+- **Beam search on the graphics card** for finished lines (better translations); the line being spoken refreshes about every half second when the PC is fast enough (it was every 1.2 s), and starts after 1 s of speech instead of 1.5 s.
+- **Loops removed**: a word or phrase Whisper repeats four or more times in a row is kept once, and a repeated segment is dropped.
+
+## 1.0.4: one half and two quarters
+
+- **Three panels**: one half fills one side (Media at first); the other side is split top and bottom into two quarters (People, Speakers, Map and Matching on top; Translate, Overlay, Transcript, Settings and Guide below).
+- **⇄** beside the half's **+** (or **Put the half on the right/left** in any tab's right-click menu) switches which side gets the half. Both dividers can be dragged; the side and the sizes are saved.
+- A layout saved by 1.0.3 opens as the nearest new layout; settings.json is never treated as damaged because of it.
+
+## 1.0.3: two halves, and VoiceID editing you can find
+
+- **Two halves side by side**, split by a vertical divider you can drag (based on Lalim's four-panel dock, with two panels). Every part of Salin is a tab: **Media** (the VoiceID player, timeline and speaker lanes) on the left; **People**, **Speakers**, **Map**, **Matching**, **Translate**, **Overlay**, **Transcript**, **Settings** and **Guide** on the right. Drag tabs between the halves, right-click to move them, close them into the **+** menu, double-click one to fill the window. The layout is saved; **Settings → Reset layout** puts it back.
+- **Panels scale like a desktop app**: settings flow into side-by-side columns when a half is wide, cards fill the width in a grid with the selected person's details beside them, the voice map grows with its panel, and the Guide has its contents beside the text. The window opens at 1280 × 800 (or as you left it) and is never resized by Salin.
+- **VoiceID editing in the open**: a bar over the lanes shows the selection with **▶ Play**, **✂ Cut** (C, at the playhead), **🗑 Delete** (Delete), **Give to** (or the person's number, 1–9) and **↶ Undo** (Ctrl+Z).
+  - Click a piece to select it (Shift/Ctrl for more); double-click to hear it.
+  - Drag pieces to another lane or onto a person's card; drag a speaker's name onto a card to pair them, or onto another lane to merge.
+  - Double-click (or F2) renames people, speakers and collections in place. Cards have ✎ and 🗑 on hover and a right-click menu.
+  - Collections are chips: drop a card on one to move it there.
+  - Undo covers cuts, deletes, moves, merges, pairings, renames and deleted cards and collections.
 
 ## 1.0.1: VoiceID finds the speakers for you
 

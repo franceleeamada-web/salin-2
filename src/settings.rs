@@ -23,11 +23,18 @@ pub struct Settings {
     pub overlay_size: Option<[f32; 2]>,
     /// [Claude] 1.0.0: VoiceID matching and label settings.
     pub voiceid: MatchSettings,
+    /// [Claude] 1.0.5: the Whisper model (Medium when missing, as before).
+    pub whisper_model: crate::model::WhisperModel,
     /// [Claude] 1.0.2: the main window's size in points (while not
     /// maximized) and whether it was maximized. Salin never resizes its window
     /// itself; it opens the way it was left.
     pub window_size: Option<[f32; 2]>,
     pub window_maximized: bool,
+    /// [Claude] 1.0.3: the two halves: which tabs are where, and the divider.
+    /// [Claude] 1.0.4: the half and two quarters; an older or unreadable
+    /// layout loads as the nearest layout, never failing the whole file.
+    #[serde(deserialize_with = "crate::dock::lenient")]
+    pub dock: crate::dock::DockState,
 }
 
 impl Default for Settings {
@@ -40,8 +47,10 @@ impl Default for Settings {
             overlay_position: None,
             overlay_size: None,
             voiceid: MatchSettings::default(),
+            whisper_model: crate::model::WhisperModel::default(),
             window_size: None,
             window_maximized: false,
+            dock: crate::dock::DockState::default(),
         }
     }
 }

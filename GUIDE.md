@@ -6,13 +6,26 @@ Salin listens to what your PC is playing and shows live English subtitles over y
 
 ## Getting started
 
-1. Open Salin. The first time, it offers to download the **Whisper Medium** speech model (about 1.53 GB). Press **Download model** and wait for it to finish. The file is checked after download, so a broken download is never used.
+1. Open Salin. The first time, it offers to download the speech model (**Whisper Medium**, about 1.53 GB, unless you picked another in **Settings → Engine → Model**) and the small speech detector (about 2.3 MB). Press **Download model** and wait for it to finish. Each file is checked after download, so a broken download is never used.
 2. Press **Start** at the bottom of the window.
 3. Play any video or audio on your PC: YouTube, a streaming site, a video file, a call.
 4. English subtitles appear in the see-through overlay at the bottom of your screen, a moment after each sentence ends.
 5. Press **Stop** when you are done.
 
 The top bar shows whether Salin is listening (**LIVE**), how loud the sound is, and how fast this PC translates (see **Speed**).
+
+## The window
+
+Salin's window has three panels: one **half** that fills one side, and two **quarters** stacked on the other side. Every part of Salin is a tab in one of them. At first **Media** (the VoiceID player) is in the half on the left; **People**, **Speakers**, **Map** and **Matching** are in the top quarter; **Translate**, **Overlay**, **Transcript**, **Settings** and **Guide** are in the bottom quarter.
+
+- **⇄** (beside the half's **+**) puts the half on the other side; the quarters move across. Right-clicking any tab and picking **Put the half on the right/left** does the same. The tabs stay in their panels.
+- **Drag the dividers**: the one beside the half makes it wider or narrower; the one between the quarters makes one taller.
+- **Drag a tab** onto another panel's tabs to move it there, or right-click it and pick **Move to the half / top quarter / bottom quarter**.
+- **Double-click a tab** to let its panel fill the window; double-click again to put it back.
+- **×** on a tab closes it. Closed tabs wait in every panel's **+** menu; nothing in them is lost. **+** also moves a tab from another panel.
+- When a panel is wide, its settings spread out into columns side by side; when it is narrow they stack. Cards fill the width in a grid.
+- A layout saved by Salin 1.0.3 (two halves) opens with its left half as the half and its right half's tabs in the quarters.
+- Salin never changes the window's size or shape by itself. It opens at the size you left it (maximized if it was), with the tabs and the half's side where you left them. **Settings → Reset layout** puts them back.
 
 ## Translate
 
@@ -53,13 +66,13 @@ VoiceID adds the name of the person speaking to each subtitle, for example `Ana:
 
 VoiceID does not change anyone's voice. It only recognises voices: for each person you make a **VoiceID card**, give it a few clips of that person talking, and Salin compares every translated line with the cards.
 
-The first time, the **People** side panel offers to download the voiceprint model (about 27 MB). Finding speakers automatically needs one more small model, and voice isolation two more; the **Speakers** side panel offers them.
+The first time, the **People** tab offers to download the voiceprint model (about 27 MB). Finding speakers automatically needs one more small model, and voice isolation two more; the **Speakers** tab offers them.
 
-The side panel has four parts: **People** (the cards), **Speakers** (voice isolation and Find speakers), **Map** (the voice map) and **Matching** (when a line gets a name).
+VoiceID has five tabs: **Media** (the player, the timeline and the speaker lanes), **People** (the cards), **Speakers** (voice isolation and Find speakers), **Map** (the voice map) and **Matching** (when a line gets a name). Put Media in one half and the one you are working with in the other.
 
 ### Opening a file
 
-1. Open the **VoiceID** tab. Salin never changes the window's size or shape for a tab; make it as big as you like, or maximize it. In a wide window the side panel sits beside the player. In a narrow one the video stays at the top and everything else, side panel included, scrolls under it.
+1. Show the **Media** tab. The video fills the top of its half; the controls, the timeline and the speaker lanes are under it (they scroll when the half is short).
 2. Press **Open…** and choose a video or audio file. Only its sound is used.
 3. Salin reads the file's sound (a bar shows the progress), then the video appears with the sound's waveform underneath.
 
@@ -82,26 +95,32 @@ The timeline under the video shows the sound as a waveform. The white line is wh
 
 Mark a part where **only one person** talks: no one else speaking at the same time, as little music and laughter as possible. 3 to 15 seconds is a good length. Silence inside the part is left out automatically.
 
-### Cards (people)
+### People
 
-- **New VoiceID from part** makes a new card from the marked part and puts the cursor in its name box: type the person's name.
-- To add more clips to someone, mark another part, choose the person under **Add the marked part to**, and press **Add clip**.
-- **New VoiceID** makes an empty card.
-- Each card shows its number, name, colour, clip count and seconds of speech, with a meter: red is weak, amber fair, green good. 30 seconds of speech or more, from several different videos, works best.
-- Click a card to select it. Below the cards you can rename it, change its colour (the colour of that person's lines), move it to a collection, turn it off for live names, remove single clips, or delete the card.
+Each person you want named gets a **card** in the **People** tab.
+
+- Each card shows its **number** (#1, #2 …), name, colour, clip count and seconds of speech, with a meter: red is weak, amber fair, green good. 30 seconds of speech or more, from several different videos, works best.
+- **New person** makes an empty card and puts the cursor in its name. **New person from part** (under the timeline) makes one from the marked part.
+- **Rename**: double-click a card, press **F2**, or click **✎** on the card. Enter keeps the name, Esc cancels.
+- **Delete**: click **🗑** on the card, press **Delete** with the card selected, or right-click it. **Ctrl+Z** brings it back.
+- **Right-click** a card to rename it, delete it, move it to a collection, or switch it off for live names.
+- Click a card to select it. Its details (name, colour, collection, live names on or off, its clips) show beside the cards when the tab is wide, or under them.
+- To add more speech to someone, give them pieces from the lanes (see **Editing the lanes**), or mark a part, choose them under **Add the marked part to** and press **Add clip**.
 - Clips added from the open file are shown in the card's colour along the bottom of the timeline.
 
 ### Collections
 
-A collection is a group of people, for example one idol group.
+A collection is a group of people, for example one idol group. The collections are the chips at the top of **People**: **All**, one chip per collection with how many people are in it, and **Not in a collection**.
 
-- **New collection** makes one; type its name under the list. **Show** picks which cards are listed. New cards go into the collection shown.
-- **Delete collection** removes the group but keeps its cards.
+- Click a chip to show only those people. New people go into the collection shown.
+- **New collection** makes one and puts the cursor in its name. **Double-click** a chip to rename it.
+- **Drag a card** onto a chip to move it into that collection.
+- **Right-click** a chip to rename or delete it. Deleting keeps its people; **Ctrl+Z** brings the collection back.
 - In **Matching → Use** (or **Translate → Speaker names**) pick the collection you are watching. Salin then only considers those people, which means fewer mix-ups.
 
 ### Matching settings
 
-The **Matching** side panel decides when a line gets a name and how it looks.
+The **Matching** tab decides when a line gets a name and how it looks.
 
 - **Name who is speaking** turns VoiceID names on or off.
 - **Use**: all VoiceIDs, or one collection.
@@ -111,7 +130,7 @@ The **Matching** side panel decides when a line gets a name and how it looks.
 - **Lead**: how much better the best card must be than the second best. Raise it when two people who sound alike get mixed up.
 - **Shortest**: lines with less speech than this get no name. Short lines like "yes" or a laugh are hard to tell apart.
 - **When unsure**: show no name, or show the best guess with a question mark (`Ana?: text`). **Guess range** sets how far below Needed a guess may be.
-- **Remove music before naming**: cleans each line's sound (music, laughter, effects) before comparing its voice, with the Strength from the Speakers side. It needs the voice isolation models and adds about 0.2 seconds per line.
+- **Remove music before naming**: cleans each line's sound (music, laughter, effects) before comparing its voice, with the Strength from the Speakers tab. It needs the voice isolation models and adds about 0.2 seconds per line.
 
 ### Test
 
@@ -124,7 +143,7 @@ The **Matching** side panel decides when a line gets a name and how it looks.
 
 ### Voice isolation
 
-Variety shows are full of background music, laughter and sound effects. **Voice isolation** removes them so only voices are left, before Salin finds speakers or makes voiceprints. It is on the **Speakers** side panel.
+Variety shows are full of background music, laughter and sound effects. **Voice isolation** removes them so only voices are left, before Salin finds speakers or makes voiceprints. It is on the **Speakers** tab.
 
 - **Remove music and background sound** turns it on (it is on by default). The first time, press **Download** for its two models (about 79 MB).
 - When a file is opened, Salin cleans its voices in the background (about 1 to 3 minutes per hour of video). "Voices cleaned." shows when it is done.
@@ -137,9 +156,9 @@ Variety shows are full of background music, laughter and sound effects. **Voice 
 
 **Find speakers** listens to the whole file and works out who speaks when: every stretch of speech gets a start and an end mark, grouped by voice into **Speaker A**, **Speaker B** and so on. It works the way Bakal finds faces and groups them.
 
-1. Open a file and press **Find speakers** (under the timeline, or on the Speakers side panel). The first time, download the speaker-finding model (about 6 MB).
+1. Open a file and press **Find speakers** (under the timeline, or on the Speakers tab). The first time, download the speaker-finding model (about 6 MB).
 2. A bar shows the progress. An hour of video takes roughly 2 to 5 minutes on the processor; Fine scan detail takes longer.
-3. The speakers appear as lanes under the timeline and as a list on the Speakers side panel.
+3. The speakers appear as lanes under the timeline and as a list on the Speakers tab.
 
 The settings, each with its ↺ reset:
 
@@ -158,10 +177,11 @@ Changing Speakers, Strictness, Shortest, Fill gaps, Padding or Smallest regroups
 
 Each speaker in the list shows its pieces and seconds of speech, and:
 
+- Click its name to select the speaker; double-click it (or **✎**, or **F2**) to rename it. Renaming a speaker that is paired with a person renames the person.
 - **▶ Play** plays its pieces one after another.
-- **Add to VoiceID** adds its speech (up to 2 minutes) to a card, or makes a **New VoiceID** from it. The lane then shows the person's name and colour.
-- **Merge into** joins it with another speaker.
-- **Sounds like Ana (78%)** appears when a speaker sounds like one of your cards, with a button to add it to that card.
+- **Give to** pairs it with a person (or a **New person**): the lane takes their name and colour and its speech (up to 2 minutes) is added to their card. You can also drag the speaker's name onto the person's card in **People**, or select it and press their number.
+- **Merge into** joins it with another speaker. **🗑** deletes its pieces (**Ctrl+Z** brings them back).
+- **Sounds like Ana (78%)** appears when a speaker sounds like one of your cards, with a button to give it to that card.
 - A warning appears when some of its pieces may be someone else.
 
 ### Speaker lanes
@@ -170,27 +190,48 @@ Under the timeline, each speaker gets a lane with its own wave, in its colour, o
 
 - **Overlaps** (two people at once) are shaded with stripes across all lanes, and both lanes show a wave there.
 - **Same voice?** links above the lanes show speakers that sound alike (`Speaker A ↔ 82% Speaker C`) with a **Merge** button.
-- **Click** a piece to hear it. **Drag** a piece's left or right edge to adjust its marks. **Right-click** a piece to play it, move it to another speaker (or a new one), add it to a VoiceID, or delete it.
-- **Click** a lane's name to select that speaker. **Click** an empty part of a lane to go there.
+- **Click** a piece to select it (and move the playhead there); **Shift** or **Ctrl** + click adds more. **Double-click** a piece to hear it.
+- **Drag** a piece's left or right edge to adjust its marks.
+- **Click** a lane's name to select that speaker; double-click it to rename. **Click** an empty part of a lane to go there.
+- **Right-click** a piece to play it, cut it there, give it to a person, move it to another lane, rename its speaker, or delete it.
 - A piece with an amber outline and **!** doesn't sound like the rest of its speaker; it was probably given to the wrong one.
 - **Mouse wheel** zooms like on the timeline (with more than six lanes it scrolls the lanes instead).
 
+### Editing the lanes
+
+The bar above the lanes says what is selected and has a button for each change, with its key:
+
+- **▶ Play**: the selected pieces one after another.
+- **✂ Cut** (**C**): cuts in two at the playhead, so a piece where two people talk one after the other can be split. It cuts the selected pieces; with none of them under the playhead, every piece under it.
+- **🗑 Delete** (**Delete**): deletes the selected pieces, or the selected speaker's.
+- **Give to** (or the person's number, **1** to **9**): gives the selection to that person. Pieces move to that person's lane (made if there is none) and their speech is added to the card; a whole selected speaker is paired with them. A number with no card yet makes a new person. With nothing selected but a marked part, the number adds the part to that person.
+- **↶ Undo** (**Ctrl+Z**): takes back the last change: cuts, deletes, moves, merges, pairings, renames and deleted cards or collections.
+
+Drag and drop:
+
+- Drag pieces onto another lane to move them there, or onto a person's card in **People** to give them to that person.
+- Drag a speaker's name onto a person's card to pair them, or onto another lane to merge them.
+- While dragging, **People** shows **Drop here for a new person**.
+
+**Esc** clears the selection and the marks. The keys work while Media or People is showing and you are not typing in a box.
+
 ### Wave badges
 
-While a file plays, a small badge with a moving wave sits in the top-left corner of the video for whoever is talking: their name if they were added to a VoiceID, otherwise "Speaker B". When two people talk at once, two badges show. This helps you match a voice to the face on screen. Turn them off on the Speakers side panel.
+While a file plays, a small badge with a moving wave sits in the top-left corner of the video for whoever is talking: their name if they were added to a VoiceID, otherwise "Speaker B". When two people talk at once, two badges show. This helps you match a voice to the face on screen. Turn them off on the Speakers tab.
 
 ### Voice map
 
-The **Map** side panel shows every piece as a dot, coloured by speaker. Pieces that sound alike sit close together.
+The **Map** tab shows every piece as a dot, coloured by speaker. Pieces that sound alike sit close together.
 
 - Two colours mixed together: probably one person split in two, or two very alike voices. Merge them, or add more clips for both.
 - A dot far from its own colour (amber ring): probably given to the wrong speaker.
-- **Click** a dot to hear it. **Drag** to draw a circle around dots; then **Move to** another speaker, **Add to VoiceID**, **Play** them, or **Clear**.
+- **Click** a dot to hear it (Shift or Ctrl + click adds it to the selection). **Drag** to draw a circle around dots; then **Give to** a person, **Move to lane**, **Delete**, **Play** them, or **Clear**.
+- The map and the lanes share one selection: dots circled here are selected in the lanes too, so the keys work on them.
 
 ### Warnings on cards
 
 - A card with a **⚠** has a clip that doesn't sound like the rest of the card. The card's clip list marks it with how alike it is. It was probably given to the wrong person: remove it.
-- The People side panel warns when two cards **sound very alike**. Add clips from other videos to both, and raise **Lead**.
+- The People tab warns when two cards **sound very alike**. Add clips from other videos to both, and raise **Lead**.
 
 ### Tips for idol groups and variety shows
 
@@ -199,13 +240,13 @@ The **Map** side panel shows every piece as a dot, coloured by speaker. Pieces t
 - Add clips from different videos, days and moods. One long clip helps less than several short ones from different places.
 - Pick the group's collection in **Use** before you start, so members of other groups are not considered.
 - If two members keep getting mixed up, add more clips for both and raise **Lead**.
-- The quickest way to build cards: open an episode, set **Speakers** to the number of people, **Find speakers**, listen to each lane, then **Add to VoiceID** for each member.
+- The quickest way to build cards: open an episode, set **Speakers** to the number of people, **Find speakers**, listen to each lane, then drag each lane's name onto the member's card (or select it and press the member's number).
 
 ### What VoiceID can't do
 
 - Live, it names whole lines. When two people talk in one line (a quick back-and-forth), the line gets one name, or none. Find speakers on a file does split them.
 - Talking over each other, loud music, laughter and sound effects make matching less reliable. Voice isolation helps with music and effects; overlapping voices are found and left out, not separated.
-- Find speakers may split one person into two speakers or join two similar voices. Set the exact number of speakers when you know it, and fix the rest with Merge, Move to, and the voice map.
+- Find speakers may split one person into two speakers or join two similar voices. Set the exact number of speakers when you know it, and fix the rest with Merge, Cut, dragging pieces between lanes, and the voice map.
 - Very short lines get no name.
 - Dubbed videos give the voice actor's voice, not the person on screen.
 - It is not 100% right. Treat names as a helpful hint.
@@ -217,23 +258,35 @@ The **Map** side panel shows every piece as a dot, coloured by speaker. Pieces t
 - Clips can't be played back later, because their sound is not kept.
 - The cleaned voices and the speakers found are kept in memory only while the file is open. **Hear: Voices only** writes the cleaned sound to a temporary file in the `voiceid` folder so the player can play it; it is deleted when the file is closed or Salin quits (and at the next start if Salin was stopped abruptly).
 
+## Speech model
+
+Pick the model in **Settings → Engine → Model**. Each one is its own download, and switching back to a model you already have does not download it again. A new choice is used the next time you press **Start**.
+
+- **Whisper Medium** (about 1.53 GB): the fastest. Use it on a PC without an NVIDIA graphics card, or when a large model can't keep up.
+- **Whisper Large-v2** (about 3.09 GB): usually the most accurate translation into English. Recommended with an NVIDIA graphics card (it needs about 4 GB of its memory).
+- **Whisper Large-v3** (about 3.10 GB): writes down speech more accurately than Large-v2, but its translation into English is often weaker. Try it if Large-v2 gets names or words wrong in your language.
+
+Salin also uses a **speech detector** (Silero VAD, about 2.3 MB, runs on the processor). It tells speech apart from music, noise and silence, so lines start and end on real speech, quiet words are kept, and music alone is never "translated". If it can't be used, Salin says so and listens for loudness instead, as before 1.0.5.
+
+On an NVIDIA graphics card, finished lines are worked out with beam search (Whisper weighs five versions of each line and keeps the best), which translates noticeably better than taking the first guess. The line being spoken is refreshed as often as the PC allows, about every half second on a fast card. When Whisper gets stuck repeating the same word or phrase, Salin keeps it once.
+
 ## Settings
 
-The **Settings** tab shows the audio source (the PC's whole sound output), the speech model, whether it runs on the graphics card (CUDA) or the processor (CPU), and the model download when it is missing.
+The **Settings** tab has **Reset layout** (tabs back where they started) and shows the audio source (the PC's whole sound output), the speech model, whether it runs on the graphics card (CUDA) or the processor (CPU), and the model download when it is missing.
 
-Salin remembers the window's size (and whether it was maximized), the translation mode, the manual language, every overlay option, the overlay's position and size, and the VoiceID matching settings. A damaged settings file is copied to `settings.damaged.json` and the defaults are used; Salin says so in the window. The same goes for `voiceid.json`.
+Salin remembers the window's size (and whether it was maximized), where the tabs are, which side the half is on and the dividers, the translation mode, the manual language, every overlay option, the overlay's position and size, and the VoiceID matching settings. A damaged settings file is copied to `settings.damaged.json` and the defaults are used; Salin says so in the window. The same goes for `voiceid.json`.
 
 ## Speed
 
 - The top bar shows the speed, for example `NVIDIA CUDA · 0.2× real time`. 0.2× means one second of speech takes 0.2 seconds to translate.
 - Above 1.0× the PC can't keep up. Salin then skips the oldest waiting sound so subtitles stay close to what is playing, and says how much it skipped.
-- Whisper Medium needs an NVIDIA graphics card (CUDA) for live subtitles. On the processor alone it is usually too slow.
+- Whisper Medium needs an NVIDIA graphics card (CUDA) for live subtitles. On the processor alone it is usually too slow. The Large models are about twice as slow as Medium; on the graphics card they should still keep up (check the speed in the top bar). If they don't, go back to Medium.
 - VoiceID adds very little: about 50 ms per line on the processor, plus about 0.2 seconds when **Remove music before naming** is on.
 - On a VoiceID file, voice isolation takes about 1 to 3 minutes per hour of video and Find speakers about 2 to 5 (Normal scan detail), on the processor.
 
 ## Privacy and files
 
-- No cloud service is used. The only downloads are the models, each checked before use: the speech model, the voiceprint model, and for VoiceID's automatic features the speaker-finding model and the two voice isolation models.
+- No cloud service is used. The only downloads are the models, each checked before use: the speech model and speech detector, the voiceprint model, and for VoiceID's automatic features the speaker-finding model and the two voice isolation models.
 - Salin's files are in its own folder: `models` (all the models), `settings.json`, and `voiceid` (VoiceID cards).
 - Uninstalling with `Uninstall-Salin.ps1` keeps the models, settings and VoiceID cards. Add `-RemoveModel` to remove them too.
 
@@ -241,7 +294,8 @@ Salin remembers the window's size (and whether it was maximized), the translatio
 
 - **No subtitles appear**: check that Salin says **LIVE** and the sound meter moves while something plays. Salin listens to the default Windows playback device; sound sent to another device is not heard.
 - **Wrong language**: switch to **Manual language** and pick the language.
-- **Subtitles lag behind**: look at the speed in the top bar. Above 1.0× the PC is too slow for live translation (see **Speed**).
+- **Subtitles lag behind**: look at the speed in the top bar. Above 1.0× the PC is too slow for live translation (see **Speed**). With a Large model, try Whisper Medium.
+- **Lines appear for music or silence, or words are made up**: make sure the speech detector is installed (no warning about it in the window). Large-v2 makes things up less often than Medium.
 - **The overlay is gone**: turn on **Show overlay** in the Overlay tab. If it is off-screen (a monitor was unplugged), it comes back to the bottom centre on the next start.
 - **The player says it can't load libmpv-2.dll**: VoiceID's player uses mpv. Put `libmpv-2.dll` in an `mpv` folder inside Salin's folder, or next to salin.exe, or set the `SALIN_MPV_DLL` environment variable to its full path.
 - **A file won't open in VoiceID**: Salin uses mpv to read it; a file mpv can't play can't be used.
