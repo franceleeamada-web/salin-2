@@ -1129,7 +1129,8 @@ mod tests {
     use super::*;
 
     /// [Claude] 1.0.3: the whole window off screen: every tab at the front of
-    /// the right half, then of the left half, at a desktop, a maximized and the
+    /// each panel in turn (1.0.4: both quarters, then the half; with the half
+    /// on the left and on the right), at a desktop, a maximized and the
     /// smallest window. Nothing panics and nothing is wider than the window.
     #[test]
     fn every_tab_draws_in_both_halves_headless() {
@@ -1139,7 +1140,8 @@ mod tests {
         let ctx = egui::Context::default();
         theme::apply(&ctx);
         let mut time = 0.0;
-        for half in [1, 0] {
+        for (half, half_right) in [(1, false), (2, false), (0, false), (2, true), (0, true)] {
+            app.dock.half_right = half_right;
             for tab in dock::ALL_TABS {
                 app.dock.move_to(tab, half, None);
                 for size in [Vec2::new(1280.0, 800.0), Vec2::new(1920.0, 1080.0), Vec2::new(760.0, 480.0)] {

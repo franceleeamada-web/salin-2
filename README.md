@@ -1,8 +1,14 @@
-# Salin 1.0.3
+# Salin 1.0.4
 
 A standalone Windows desktop app that listens to PC playback audio (YouTube, videos, anything your PC plays) and shows live English subtitles over your screen, translated locally. With VoiceID, each line can start with the name of the person speaking.
 
 **Full user guide:** [GUIDE.md](GUIDE.md), also built into the app (Guide tab). It covers every feature and grows with each new one.
+
+## 1.0.4: one half and two quarters
+
+- **Three panels**: one half fills one side (Media at first); the other side is split top and bottom into two quarters (People, Speakers, Map and Matching on top; Translate, Overlay, Transcript, Settings and Guide below).
+- **⇄** beside the half's **+** (or **Put the half on the right/left** in any tab's right-click menu) switches which side gets the half. Both dividers can be dragged; the side and the sizes are saved.
+- A layout saved by 1.0.3 opens as the nearest new layout; settings.json is never treated as damaged because of it.
 
 ## 1.0.3: two halves, and VoiceID editing you can find
 

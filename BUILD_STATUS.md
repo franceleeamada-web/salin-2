@@ -1,4 +1,11 @@
-# Salin 1.0.3 — build status
+# Salin 1.0.4 — build status
+
+## What changed in 1.0.4
+
+- **The half and two quarters** (`src/dock.rs`, Franz): `DockState.panels` is now three panels (0 the half, 1 the top quarter, 2 the bottom quarter), with `split` (the half's width), `split_quarters` (the top quarter's height) and `half_right` (which side the half is on). `rects` lays them out; two dividers (`one_divider`); ⇄ after the half's + and a right-click item swap the sides. `PanelTab::home`: Media → half, People/Speakers/Map/Matching → top, the rest → bottom. Default split 0.5.
+- **Old layouts**: `DockState` deserializes through `SavedDock`, so 1.0.3's two halves load (left half → the half, right half's tabs → the quarter each belongs in, front tab and divider kept). `Settings.dock` uses `dock::lenient`: an unreadable layout gives the default, never a damaged settings.json.
+- Tests: `two_halves_from_1_0_3_load`, `half_and_quarters_split_swap_and_fill`; `dock_draws_and_wraps_headless` draws all three panels with the half on each side; `every_tab_draws_in_both_halves_headless` puts every tab in each panel, half on the left and the right.
+- Verification (laptop, 2026-11-28): `Build-Salin.ps1` (CPU build; no CUDA toolkit on the laptop; LIBCLANG_PATH set to an existing libclang.dll); `cargo test --release`: 66 passed, 0 failed, 7 ignored. Not checked: on screen.
 
 ## What changed in 1.0.3
 

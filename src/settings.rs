@@ -29,6 +29,9 @@ pub struct Settings {
     pub window_size: Option<[f32; 2]>,
     pub window_maximized: bool,
     /// [Claude] 1.0.3: the two halves: which tabs are where, and the divider.
+    /// [Claude] 1.0.4: the half and two quarters; an older or unreadable
+    /// layout loads as the nearest layout, never failing the whole file.
+    #[serde(deserialize_with = "crate::dock::lenient")]
     pub dock: crate::dock::DockState,
 }
 

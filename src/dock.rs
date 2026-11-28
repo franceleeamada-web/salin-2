@@ -1,3 +1,7 @@
+//! [Claude] 1.0.4 (Franz): one half and two quarters. The half (Media at first)
+//! fills one side; the other side is split top and bottom into two quarters.
+//! ⇄ (or a tab's right-click menu) puts the half on the other side. Both
+//! dividers can be dragged.
 //! [Claude] 1.0.3 (Franz): two halves side by side, split by a vertical divider
 //! you can drag. Based on Lalim 1.0.15's four-panel dock (src/dock.rs), with two
 //! panels instead of four. Every part of Salin is a tab: drag a tab to the other
@@ -10,10 +14,16 @@ use crate::theme;
 use eframe::egui::{self, Color32, Rect, RichText};
 use serde::{Deserialize, Serialize};
 
-/// Panels: 0 left, 1 right.
-pub const PLACES: [&str; 2] = ["left", "right"];
-/// The smallest a half gets, so the divider never hides one.
+/// Panels: 0 the half, 1 the top quarter, 2 the bottom quarter.
+pub const PLACES: [&str; 3] = ["half", "top quarter", "bottom quarter"];
+pub const PANELS: usize = 3;
+/// The smallest width a panel gets, so the divider never hides one.
 pub const PANEL_MIN: f32 = 280.0;
+/// The smallest height a quarter gets.
+pub const QUARTER_MIN: f32 = 120.0;
+/// Room after the tabs for + (and ⇄ on the half).
+const PLUS_ROOM: f32 = 30.0;
+const SWAP_ROOM: f32 = 58.0;
 /// The gap between the halves, where the divider is grabbed.
 pub const DIVIDER: f32 = 6.0;
 pub const TAB_ROW: f32 = 28.0;
@@ -80,23 +90,88 @@ impl PanelTab {
         }
     }
 
-    /// The half a tab goes back to when it is shown again (its default place).
+    /// The panel a tab goes back to when it is shown again (its default place).
     pub fn home(self) -> usize {
         match self {
             PanelTab::Media => 0,
-            _ => 1,
+            PanelTab::People | PanelTab::Speakers | PanelTab::Map | PanelTab::Matching => 1,
+            _ => 2,
         }
     }
 }
 
-/// Where the tabs are and how wide the halves are (saved in settings.json).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// [Claude] 1.0.4: a saved layout that cannot be read gives the default layout,
+/// never a settings.json that fails to load.
+pub fn lenient<'de, D: serde::Deserializer<'de>>(d: D) -> Result<DockState, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    let mut s: DockState = serde_json::from_value(v).unwrap_or_default();
+    s.sanitize();
+    Ok(s)
+}
+
+/// What settings.json holds, in any version: 1.0.3 saved two halves, 1.0.4
+/// saves the half and two quarters.
+#[derive(Default, Deserialize)]
 #[serde(default)]
+struct SavedDock {
+    panels: Vec<Vec<PanelTab>>,
+    active: Vec<usize>,
+    split: Option<f32>,
+    split_quarters: Option<f32>,
+    half_right: bool,
+    focus: usize,
+}
+
+impl From<SavedDock> for DockState {
+    fn from(s: SavedDock) -> Self {
+        let mut d = DockState::default();
+        if s.panels.is_empty() {
+            return d;
+        }
+        let active = |p: usize| s.active.get(p).copied().unwrap_or(0);
+        if s.panels.len() == 2 {
+            // 1.0.3's two halves: the left half becomes the half; the right
+            // half's tabs go to the quarter each one belongs in.
+            let right = &s.panels[1];
+            let front = right.get(active(1)).copied();
+            let top: Vec<PanelTab> = right.iter().copied().filter(|t| t.home() != 2).collect();
+            let bottom: Vec<PanelTab> = right.iter().copied().filter(|t| t.home() == 2).collect();
+            let front_in = |list: &[PanelTab]| front.and_then(|f| list.iter().position(|t| *t == f)).unwrap_or(0);
+            d.active = [active(0), front_in(&top), front_in(&bottom)];
+            d.panels = [s.panels[0].clone(), top, bottom];
+            d.focus = s.focus.min(1);
+        } else {
+            for p in 0..PANELS {
+                d.panels[p] = s.panels.get(p).cloned().unwrap_or_default();
+                d.active[p] = active(p);
+            }
+            d.focus = s.focus;
+            d.half_right = s.half_right;
+            if let Some(q) = s.split_quarters {
+                d.split_quarters = q;
+            }
+        }
+        if let Some(x) = s.split {
+            d.split = x;
+        }
+        d.sanitize();
+        d
+    }
+}
+
+/// Where the tabs are and how big the panels are (saved in settings.json).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "SavedDock")]
 pub struct DockState {
-    pub panels: [Vec<PanelTab>; 2],
-    pub active: [usize; 2],
-    /// The divider, as a part of the width (0..1).
+    /// 0 the half, 1 the top quarter, 2 the bottom quarter.
+    pub panels: [Vec<PanelTab>; PANELS],
+    pub active: [usize; PANELS],
+    /// The half's width, as a part of the window's width (0..1).
     pub split: f32,
+    /// The top quarter's height, as a part of the height (0..1).
+    pub split_quarters: f32,
+    /// [Claude] 1.0.4 (Franz): the half is on the right (quarters on the left).
+    pub half_right: bool,
     /// The half last clicked: its tab gets the keys.
     pub focus: usize,
     /// A half filling the window (double-click a tab); not saved.
@@ -109,20 +184,13 @@ impl Default for DockState {
         DockState {
             panels: [
                 vec![PanelTab::Media],
-                vec![
-                    PanelTab::People,
-                    PanelTab::Speakers,
-                    PanelTab::Map,
-                    PanelTab::Matching,
-                    PanelTab::Translate,
-                    PanelTab::Overlay,
-                    PanelTab::Transcript,
-                    PanelTab::Settings,
-                    PanelTab::Guide,
-                ],
+                vec![PanelTab::People, PanelTab::Speakers, PanelTab::Map, PanelTab::Matching],
+                vec![PanelTab::Translate, PanelTab::Overlay, PanelTab::Transcript, PanelTab::Settings, PanelTab::Guide],
             ],
-            active: [0; 2],
-            split: 0.58,
+            active: [0; PANELS],
+            split: 0.5,
+            split_quarters: 0.5,
+            half_right: false,
             focus: 0,
             maximized: None,
         }
@@ -134,7 +202,7 @@ impl DockState {
     /// each tab once, sizes in range.
     pub fn sanitize(&mut self) {
         let mut seen = Vec::new();
-        for p in 0..2 {
+        for p in 0..PANELS {
             self.panels[p].retain(|t| {
                 if seen.contains(t) {
                     false
@@ -145,15 +213,20 @@ impl DockState {
             });
             self.active[p] = self.active[p].min(self.panels[p].len().saturating_sub(1));
         }
-        if !self.split.is_finite() {
-            self.split = 0.58;
+        for f in [&mut self.split, &mut self.split_quarters] {
+            if !f.is_finite() {
+                *f = 0.5;
+            }
+            *f = f.clamp(0.05, 0.95);
         }
-        self.split = self.split.clamp(0.05, 0.95);
-        self.focus = self.focus.min(1);
+        self.focus = self.focus.min(PANELS - 1);
+        if self.maximized.is_some_and(|m| m >= PANELS) {
+            self.maximized = None;
+        }
     }
 
     pub fn find(&self, t: PanelTab) -> Option<(usize, usize)> {
-        (0..2).find_map(|p| self.panels[p].iter().position(|x| *x == t).map(|i| (p, i)))
+        (0..PANELS).find_map(|p| self.panels[p].iter().position(|x| *x == t).map(|i| (p, i)))
     }
 
     pub fn active_tab(&self, p: usize) -> Option<PanelTab> {
@@ -210,19 +283,36 @@ impl DockState {
         }
     }
 
-    /// The two halves' rectangles in `area` (a half filling the window gets all of it).
-    pub fn rects(&self, area: Rect) -> [Rect; 2] {
+    /// [Claude] 1.0.4: the half, the top quarter and the bottom quarter in
+    /// `area` (a panel filling the window gets all of it).
+    pub fn rects(&self, area: Rect) -> [Rect; PANELS] {
         if let Some(m) = self.maximized {
-            let mut out = [Rect::NOTHING; 2];
+            let mut out = [Rect::NOTHING; PANELS];
             out[m] = area;
             return out;
         }
-        let half = DIVIDER / 2.0;
+        let gap = DIVIDER / 2.0;
         let lo = PANEL_MIN.min(area.width() / 2.0);
-        let x = area.left() + (area.width() * self.split).clamp(lo, (area.width() - lo).max(lo));
+        let half_w = (area.width() * self.split).clamp(lo, (area.width() - lo).max(lo));
+        let (half, column) = if self.half_right {
+            let x = area.right() - half_w;
+            (
+                Rect::from_min_max(egui::pos2(x + gap, area.top()), area.max),
+                Rect::from_min_max(area.min, egui::pos2(x - gap, area.bottom())),
+            )
+        } else {
+            let x = area.left() + half_w;
+            (
+                Rect::from_min_max(area.min, egui::pos2(x - gap, area.bottom())),
+                Rect::from_min_max(egui::pos2(x + gap, area.top()), area.max),
+            )
+        };
+        let lo_y = QUARTER_MIN.min(area.height() / 2.0);
+        let y = area.top() + (area.height() * self.split_quarters).clamp(lo_y, (area.height() - lo_y).max(lo_y));
         [
-            Rect::from_min_max(area.min, egui::pos2(x - half, area.bottom())),
-            Rect::from_min_max(egui::pos2(x + half, area.top()), area.max),
+            half,
+            Rect::from_min_max(column.min, egui::pos2(column.right(), y - gap)),
+            Rect::from_min_max(egui::pos2(column.left(), y + gap), column.max),
         ]
     }
 }
@@ -240,12 +330,11 @@ struct TabSpot {
 
 /// Lays out a half's tabs in rows that wrap, so no tab is ever hidden.
 /// Returns the tabs' places and the height of the whole tab area.
-fn tab_layout(ui: &egui::Ui, tabs: &[(usize, PanelTab)], row: Rect) -> (Vec<TabSpot>, f32) {
+fn tab_layout(ui: &egui::Ui, tabs: &[(usize, PanelTab)], row: Rect, plus_room: f32) -> (Vec<TabSpot>, f32) {
     let font = egui::FontId::proportional(13.0);
     let mut spots = Vec::new();
     let mut x = row.left();
     let mut y = row.top();
-    let plus_room = 30.0;
     for (index, tab) in tabs {
         let w = ui.fonts(|f| f.layout_no_wrap(tab.name().to_owned(), font.clone(), Color32::WHITE).size().x) + 18.0 + 16.0;
         if x > row.left() && x + w > row.right() - plus_room {
@@ -261,7 +350,7 @@ fn tab_layout(ui: &egui::Ui, tabs: &[(usize, PanelTab)], row: Rect) -> (Vec<TabS
 /// What a half asks for when its tabs are used.
 type DockOp = Box<dyn FnOnce(&mut DockState)>;
 
-/// Draws both halves and the divider in `area`. `hidden` tabs (for example
+/// Draws the half, the two quarters and the dividers in `area`. `hidden` tabs (for example
 /// Transcript while the overlay shows the subtitles) are left out of the tab
 /// rows. `contents` draws a tab's body. Returns true when the layout changed
 /// (save it).
@@ -285,7 +374,7 @@ pub fn dock_ui(
             }
         }
     }
-    for p in 0..2 {
+    for p in 0..PANELS {
         if rects[p].width() > 1.0 && rects[p].height() > 1.0 {
             changed |= panel(ui, state, p, rects[p], hidden, contents);
         }
@@ -293,22 +382,42 @@ pub fn dock_ui(
     changed
 }
 
-fn divider(ui: &mut egui::Ui, state: &mut DockState, area: Rect, rects: &[Rect; 2]) -> bool {
-    let grip = Rect::from_min_max(egui::pos2(rects[0].right(), area.top()), egui::pos2(rects[1].left(), area.bottom()));
-    let r = ui.interact(grip, egui::Id::new("salin_dock_divider"), egui::Sense::drag());
-    let r = r.on_hover_cursor(egui::CursorIcon::ResizeHorizontal).on_hover_text("Drag to resize the halves.");
+/// [Claude] 1.0.4: two dividers: the one beside the half (drag sideways) and
+/// the one between the quarters (drag up and down).
+fn divider(ui: &mut egui::Ui, state: &mut DockState, area: Rect, rects: &[Rect; PANELS]) -> bool {
+    let (half, top, bottom) = (rects[0], rects[1], rects[2]);
+    let side = if state.half_right {
+        Rect::from_min_max(egui::pos2(top.right(), area.top()), egui::pos2(half.left(), area.bottom()))
+    } else {
+        Rect::from_min_max(egui::pos2(half.right(), area.top()), egui::pos2(top.left(), area.bottom()))
+    };
+    let between = Rect::from_min_max(egui::pos2(top.left(), top.bottom()), egui::pos2(top.right(), bottom.top()));
+    let mut changed = false;
+    // Dragging right makes a half on the left wider and a half on the right narrower.
+    let sign = if state.half_right { -1.0 } else { 1.0 };
+    changed |= one_divider(ui, side, "salin_dock_divider", true, "Drag to resize the half and the quarters.", area.width(), PANEL_MIN, sign, &mut state.split);
+    changed |= one_divider(ui, between, "salin_dock_divider_quarters", false, "Drag to resize the two quarters.", area.height(), QUARTER_MIN, 1.0, &mut state.split_quarters);
+    changed
+}
+
+#[allow(clippy::too_many_arguments)]
+fn one_divider(ui: &mut egui::Ui, grip: Rect, id: &str, sideways: bool, tip: &str, len: f32, min: f32, sign: f32, part: &mut f32) -> bool {
+    let cursor = if sideways { egui::CursorIcon::ResizeHorizontal } else { egui::CursorIcon::ResizeVertical };
+    let r = ui.interact(grip, egui::Id::new(id), egui::Sense::drag());
+    let r = r.on_hover_cursor(cursor).on_hover_text(tip);
     let hot = r.hovered() || r.dragged();
     ui.painter().rect_filled(grip, 0.0, if hot { Color32::from_rgb(60, 66, 78) } else { theme::grip_fill() });
-    let raw_id = egui::Id::new("salin_dock_divider_raw");
+    let raw_id = egui::Id::new((id, "raw"));
     let mut changed = false;
     if r.dragged() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
-        let len = area.width().max(1.0);
-        let lo = (PANEL_MIN / len).min(0.5);
+        ui.ctx().set_cursor_icon(cursor);
+        let len = len.max(1.0);
+        let lo = (min / len).min(0.5);
+        let delta = if sideways { r.drag_delta().x } else { r.drag_delta().y };
         // The raw place follows the mouse; the divider stops at the smallest size.
-        let raw = ui.ctx().data(|d| d.get_temp::<f32>(raw_id)).unwrap_or(state.split) + r.drag_delta().x / len;
+        let raw = ui.ctx().data(|d| d.get_temp::<f32>(raw_id)).unwrap_or(*part) + sign * delta / len;
         ui.ctx().data_mut(|d| d.insert_temp(raw_id, raw));
-        state.split = raw.clamp(lo, 1.0 - lo);
+        *part = raw.clamp(lo, 1.0 - lo);
         changed = true;
     }
     if r.drag_stopped() {
@@ -317,7 +426,25 @@ fn divider(ui: &mut egui::Ui, state: &mut DockState, area: Rect, rects: &[Rect; 
     changed
 }
 
-/// One half: its tab rows (tabs, +), then the front tab's contents.
+/// The ⇄ button's tooltip and the right-click menu item: where the half goes.
+fn swap_label(half_right: bool) -> &'static str {
+    if half_right { "Put the half on the left" } else { "Put the half on the right" }
+}
+
+/// ⇄: two arrows, drawn so they look the same in every font.
+fn paint_swap(painter: &egui::Painter, r: Rect, c: Color32) {
+    let k = r.shrink2(egui::vec2(5.0, 6.0));
+    let s = egui::Stroke::new(1.4_f32, c);
+    let (y1, y2) = (k.top() + k.height() * 0.3, k.top() + k.height() * 0.7);
+    painter.line_segment([egui::pos2(k.left(), y1), egui::pos2(k.right(), y1)], s);
+    painter.line_segment([egui::pos2(k.right() - 4.0, y1 - 3.0), egui::pos2(k.right(), y1)], s);
+    painter.line_segment([egui::pos2(k.right() - 4.0, y1 + 3.0), egui::pos2(k.right(), y1)], s);
+    painter.line_segment([egui::pos2(k.left(), y2), egui::pos2(k.right(), y2)], s);
+    painter.line_segment([egui::pos2(k.left() + 4.0, y2 - 3.0), egui::pos2(k.left(), y2)], s);
+    painter.line_segment([egui::pos2(k.left() + 4.0, y2 + 3.0), egui::pos2(k.left(), y2)], s);
+}
+
+/// One panel: its tab rows (tabs, +, and ⇄ on the half), then the front tab's contents.
 fn panel(
     ui: &mut egui::Ui,
     state: &mut DockState,
@@ -335,7 +462,7 @@ fn panel(
         }
     }
     let row_area = Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.top() + TAB_ROW));
-    let (spots, tabs_height) = tab_layout(ui, &visible, row_area);
+    let (spots, tabs_height) = tab_layout(ui, &visible, row_area, if p == 0 { SWAP_ROOM } else { PLUS_ROOM });
     let row = Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.top() + tabs_height.max(TAB_ROW)));
     ui.painter().rect_filled(row, 0.0, theme::grip_fill());
     let focused = state.focus == p;
@@ -376,7 +503,7 @@ fn panel(
             ops.push(Box::new(move |d| d.close(t)));
             continue;
         }
-        let resp = resp.on_hover_text(format!("{}\n{}\nDrag it to the other half, double-click to fill the window, right-click to move it.", t.name(), t.tip()));
+        let resp = resp.on_hover_text(format!("{}\n{}\nDrag it to another panel, double-click to fill the window, right-click to move it.", t.name(), t.tip()));
         if resp.double_clicked() {
             ops.push(Box::new(move |d| d.maximized = if d.maximized == Some(p) { None } else { Some(p) }));
         } else if resp.clicked() {
@@ -398,14 +525,20 @@ fn panel(
             }
         }
         let maximized = state.maximized;
+        let half_right = state.half_right;
         resp.context_menu(|ui| {
-            let other = 1 - p;
-            if ui.button(format!("Move to the {} half", PLACES[other])).clicked() {
-                ops.push(Box::new(move |d| d.move_to(t, other, None)));
+            for other in (0..PANELS).filter(|q| *q != p) {
+                if ui.button(format!("Move to the {}", PLACES[other])).clicked() {
+                    ops.push(Box::new(move |d| d.move_to(t, other, None)));
+                    ui.close_menu();
+                }
+            }
+            if ui.button(swap_label(half_right)).on_hover_text("Swap sides: the half and the two quarters change places (⇄ beside the half's + does the same).").clicked() {
+                ops.push(Box::new(|d| d.half_right = !d.half_right));
                 ui.close_menu();
             }
             let fill = if maximized == Some(p) { "Put back" } else { "Fill window" };
-            if ui.button(fill).on_hover_text("Let this half fill the window, or put it back (double-clicking a tab does the same).").clicked() {
+            if ui.button(fill).on_hover_text("Let this panel fill the window, or put it back (double-clicking a tab does the same).").clicked() {
                 ops.push(Box::new(move |d| d.maximized = if d.maximized == Some(p) { None } else { Some(p) }));
                 ui.close_menu();
             }
@@ -427,7 +560,7 @@ fn panel(
                 let at = place.iter().position(|list| list.contains(&t));
                 let here = at == Some(p);
                 let label = match at {
-                    Some(q) if q != p => format!("{}   ({} half)", t.name(), PLACES[q]),
+                    Some(q) if q != p => format!("{}   ({})", t.name(), PLACES[q]),
                     _ => t.name().to_owned(),
                 };
                 if ui.add(egui::Button::new(label).selected(here)).on_hover_text(format!("{}\n{}", t.name(), t.tip())).clicked() {
@@ -437,8 +570,21 @@ fn panel(
             }
         })
         .response
-        .on_hover_text(format!("Add a tab\nPick any tab to show it in this ({}) half. A tab in the other half moves here.", PLACES[p]));
+        .on_hover_text(format!("Add a tab\nPick any tab to show it in this panel (the {}). A tab in another panel moves here.", PLACES[p]));
     });
+    // [Claude] 1.0.4 (Franz): ⇄ beside the half's + puts the half on the other side.
+    if p == 0 {
+        let swap = Rect::from_min_size(egui::pos2(plus.right() + 4.0, plus.top()), egui::vec2(24.0, plus.height()));
+        let r = ui.interact(swap, egui::Id::new("salin_dock_swap"), egui::Sense::click());
+        if r.hovered() {
+            ui.painter().rect_filled(swap, 0.0, TAB_ON);
+        }
+        paint_swap(ui.painter(), swap, if r.hovered() { Color32::WHITE } else { muted });
+        let tip = format!("{}\nThe half and the two quarters change places; the tabs stay where they are.", swap_label(state.half_right));
+        if r.on_hover_text(tip).clicked() {
+            ops.push(Box::new(|d| d.half_right = !d.half_right));
+        }
+    }
     // A tab dropped on this tab row comes here.
     if let Some(t) = dragging {
         if pointer.is_some_and(|pt| row.contains(pt)) {
@@ -490,7 +636,7 @@ mod tests {
         assert_eq!(d.find(PanelTab::Guide), None);
         assert_eq!(d.active_tab(0), Some(PanelTab::Media));
         d.reveal(PanelTab::Guide);
-        assert_eq!(d.find(PanelTab::Guide).map(|f| f.0), Some(1), "a closed tab comes back in its own half");
+        assert_eq!(d.find(PanelTab::Guide).map(|f| f.0), Some(2), "a closed tab comes back in its own panel");
         d.maximized = Some(1);
         assert!(!d.is_shown(PanelTab::Media));
         d.reveal(PanelTab::Media);
@@ -499,69 +645,119 @@ mod tests {
 
     #[test]
     fn saved_layout_is_tidied() {
-        let mut d = DockState { panels: [vec![PanelTab::Media, PanelTab::Guide], vec![PanelTab::Guide]], active: [5, 3], split: f32::NAN, focus: 7, maximized: None };
+        let mut d = DockState::default();
+        d.panels = [vec![PanelTab::Media, PanelTab::Guide], vec![PanelTab::Guide], vec![]];
+        d.active = [5, 3, 2];
+        d.split = f32::NAN;
+        d.focus = 7;
         d.sanitize();
         assert_eq!(d.panels[1], Vec::<PanelTab>::new());
-        assert_eq!(d.active, [1, 0]);
-        assert_eq!(d.split, 0.58);
-        assert_eq!(d.focus, 1);
-        let json = serde_json::to_string(&DockState::default()).unwrap();
+        assert_eq!(d.active, [1, 0, 0]);
+        assert_eq!(d.split, 0.5);
+        assert_eq!(d.focus, 2);
+        let mut swapped = DockState::default();
+        swapped.half_right = true;
+        swapped.split_quarters = 0.3;
+        let json = serde_json::to_string(&swapped).unwrap();
         let back: DockState = serde_json::from_str(&json).unwrap();
-        assert_eq!(back, DockState::default());
+        assert_eq!(back, swapped);
+    }
+
+    /// [Claude] 1.0.4: 1.0.3's two halves load as the half and two quarters,
+    /// keeping the divider and the front tabs; nothing in settings.json is lost.
+    #[test]
+    fn two_halves_from_1_0_3_load() {
+        let json = r#"{"panels":[["Media","Guide"],["People","Speakers","Map","Matching","Translate","Overlay","Transcript","Settings"]],"active":[0,4],"split":0.62,"focus":1}"#;
+        let d: DockState = serde_json::from_str(json).unwrap();
+        assert_eq!(d.panels[0], vec![PanelTab::Media, PanelTab::Guide]);
+        assert_eq!(d.panels[1], vec![PanelTab::People, PanelTab::Speakers, PanelTab::Map, PanelTab::Matching]);
+        assert_eq!(d.panels[2], vec![PanelTab::Translate, PanelTab::Overlay, PanelTab::Transcript, PanelTab::Settings]);
+        assert_eq!(d.active_tab(2), Some(PanelTab::Translate), "the front tab stays in front");
+        assert_eq!(d.split, 0.62);
+        assert!(!d.half_right);
+        // Something that cannot be read at all gives the default layout, not an error.
+        let mut de = serde_json::Deserializer::from_str(r#"{"panels":"nonsense"}"#);
+        assert_eq!(lenient(&mut de).unwrap(), DockState::default());
     }
 
     #[test]
-    fn halves_split_and_fill() {
+    fn half_and_quarters_split_swap_and_fill() {
         let mut d = DockState::default();
         let area = Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1000.0, 600.0));
-        let [l, r] = d.rects(area);
-        assert!((l.right() - 577.0).abs() < 1.0 && (r.left() - 583.0).abs() < 1.0, "{l:?} {r:?}");
+        let [h, top, bottom] = d.rects(area);
+        assert!((h.right() - 497.0).abs() < 1.0 && (top.left() - 503.0).abs() < 1.0, "{h:?} {top:?}");
+        assert_eq!(h.height(), 600.0, "the half is the full height");
+        assert!((top.bottom() - 297.0).abs() < 1.0 && (bottom.top() - 303.0).abs() < 1.0, "{top:?} {bottom:?}");
+        assert_eq!(top.x_range(), bottom.x_range());
+        d.half_right = true;
+        let [h2, top2, bottom2] = d.rects(area);
+        assert!(h2.left() > top2.right(), "the half is on the right: {h2:?} {top2:?}");
+        assert_eq!(h2.width(), h.width());
+        assert_eq!(top2.left(), 0.0);
+        assert_eq!(bottom2.x_range(), top2.x_range());
         d.split = 0.01;
-        assert!(d.rects(area)[0].width() >= PANEL_MIN - DIVIDER, "a half never gets smaller than the minimum");
-        d.maximized = Some(1);
-        assert_eq!(d.rects(area)[1], area);
+        d.split_quarters = 0.99;
+        let r = d.rects(area);
+        assert!(r[0].width() >= PANEL_MIN - DIVIDER, "the half never gets smaller than the minimum");
+        assert!(r[2].height() >= QUARTER_MIN - DIVIDER, "a quarter never gets smaller than the minimum");
+        d.maximized = Some(2);
+        assert_eq!(d.rects(area)[2], area);
     }
 
-    /// Both halves drawn off screen at several sizes; tab rows wrap.
+    /// All three panels drawn off screen at several sizes; tab rows wrap.
     #[test]
     fn dock_draws_and_wraps_headless() {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx);
         let mut d = DockState::default();
-        for size in [egui::vec2(1600.0, 900.0), egui::vec2(760.0, 500.0)] {
-            let mut drawn = Vec::new();
-            let mut body_top = 0.0;
-            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() };
-            let _ = ctx.run(input, |ctx| {
-                egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
-                    let area = ui.max_rect();
-                    dock_ui(ui, &mut d, area, &|t| t == PanelTab::Transcript, &mut |_ui, t, body| {
-                        drawn.push(t);
-                        if t != PanelTab::Media {
-                            body_top = body.top();
-                        }
+        for half_right in [false, true] {
+            d.half_right = half_right;
+            for size in [egui::vec2(1600.0, 900.0), egui::vec2(760.0, 500.0)] {
+                let mut drawn = Vec::new();
+                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() };
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+                        let area = ui.max_rect();
+                        dock_ui(ui, &mut d, area, &|t| t == PanelTab::Transcript, &mut |_ui, t, _| drawn.push(t));
                     });
                 });
-            });
-            assert_eq!(drawn, vec![PanelTab::Media, PanelTab::People]);
-            if size.x < 1000.0 {
-                assert!(body_top > TAB_ROW * 1.5, "nine tabs in a narrow half wrap to more rows ({body_top})");
+                assert_eq!(drawn, vec![PanelTab::Media, PanelTab::People, PanelTab::Translate]);
             }
         }
+        // Every tab in a narrow quarter wraps to more rows.
+        let mut d = DockState::default();
+        for t in ALL_TABS.into_iter().filter(|t| *t != PanelTab::Media) {
+            d.move_to(t, 1, None);
+        }
+        d.active[1] = 0;
+        let mut body_top = 0.0;
+        let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(760.0, 500.0))), ..Default::default() };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::none()).show(ctx, |ui| {
+                let area = ui.max_rect();
+                dock_ui(ui, &mut d, area, &|_| false, &mut |_ui, t, body| {
+                    if t == PanelTab::People {
+                        body_top = body.top();
+                    }
+                });
+            });
+        });
+        assert!(body_top > TAB_ROW * 1.5, "nine tabs in a narrow quarter wrap to more rows ({body_top})");
         // A hidden front tab gives way to the first one that can be shown.
-        d.active[1] = d.panels[1].iter().position(|t| *t == PanelTab::Transcript).unwrap();
+        let mut d = DockState::default();
+        d.active[2] = d.panels[2].iter().position(|t| *t == PanelTab::Transcript).unwrap();
         let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 700.0))), ..Default::default() };
         let mut shown = None;
         let _ = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let area = ui.max_rect();
-                dock_ui(ui, &mut d, area, &|t| t == PanelTab::Transcript, &mut |_ui, t, _| {
-                    if t != PanelTab::Media {
+                dock_ui(ui, &mut d, area, &|t| t == PanelTab::Transcript, &mut |_ui, t, body| {
+                    if body.top() > 0.0 && t != PanelTab::Media && t != PanelTab::People {
                         shown = Some(t);
                     }
                 });
             });
         });
-        assert_eq!(shown, Some(PanelTab::People));
+        assert_eq!(shown, Some(PanelTab::Translate));
     }
 }

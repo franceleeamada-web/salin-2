@@ -16,14 +16,16 @@ The top bar shows whether Salin is listening (**LIVE**), how loud the sound is, 
 
 ## The window
 
-Salin's window has two halves side by side, with a divider in the middle. Every part of Salin is a tab in one of the halves. At first **Media** (the VoiceID player) is on the left, and **People**, **Speakers**, **Map**, **Matching**, **Translate**, **Overlay**, **Transcript**, **Settings** and **Guide** are on the right.
+Salin's window has three panels: one **half** that fills one side, and two **quarters** stacked on the other side. Every part of Salin is a tab in one of them. At first **Media** (the VoiceID player) is in the half on the left; **People**, **Speakers**, **Map** and **Matching** are in the top quarter; **Translate**, **Overlay**, **Transcript**, **Settings** and **Guide** are in the bottom quarter.
 
-- **Drag the divider** to make one half wider.
-- **Drag a tab** onto the other half's tabs to move it there, or right-click it and pick **Move to the left/right half**.
-- **Double-click a tab** to let its half fill the window; double-click again to put it back.
-- **×** on a tab closes it. Closed tabs wait in the half's **+** menu; nothing in them is lost. **+** also moves a tab from the other half.
-- When a half is wide, its settings spread out into columns side by side; when it is narrow they stack. Cards fill the width in a grid.
-- Salin never changes the window's size or shape by itself. It opens at the size you left it (maximized if it was), with the tabs where you left them. **Settings → Reset layout** puts the tabs back.
+- **⇄** (beside the half's **+**) puts the half on the other side; the quarters move across. Right-clicking any tab and picking **Put the half on the right/left** does the same. The tabs stay in their panels.
+- **Drag the dividers**: the one beside the half makes it wider or narrower; the one between the quarters makes one taller.
+- **Drag a tab** onto another panel's tabs to move it there, or right-click it and pick **Move to the half / top quarter / bottom quarter**.
+- **Double-click a tab** to let its panel fill the window; double-click again to put it back.
+- **×** on a tab closes it. Closed tabs wait in every panel's **+** menu; nothing in them is lost. **+** also moves a tab from another panel.
+- When a panel is wide, its settings spread out into columns side by side; when it is narrow they stack. Cards fill the width in a grid.
+- A layout saved by Salin 1.0.3 (two halves) opens with its left half as the half and its right half's tabs in the quarters.
+- Salin never changes the window's size or shape by itself. It opens at the size you left it (maximized if it was), with the tabs and the half's side where you left them. **Settings → Reset layout** puts them back.
 
 ## Translate
 
@@ -260,7 +262,7 @@ The **Map** tab shows every piece as a dot, coloured by speaker. Pieces that sou
 
 The **Settings** tab has **Reset layout** (tabs back where they started) and shows the audio source (the PC's whole sound output), the speech model, whether it runs on the graphics card (CUDA) or the processor (CPU), and the model download when it is missing.
 
-Salin remembers the window's size (and whether it was maximized), where the tabs are and the divider, the translation mode, the manual language, every overlay option, the overlay's position and size, and the VoiceID matching settings. A damaged settings file is copied to `settings.damaged.json` and the defaults are used; Salin says so in the window. The same goes for `voiceid.json`.
+Salin remembers the window's size (and whether it was maximized), where the tabs are, which side the half is on and the dividers, the translation mode, the manual language, every overlay option, the overlay's position and size, and the VoiceID matching settings. A damaged settings file is copied to `settings.damaged.json` and the defaults are used; Salin says so in the window. The same goes for `voiceid.json`.
 
 ## Speed
 
