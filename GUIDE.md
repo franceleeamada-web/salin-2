@@ -29,7 +29,7 @@ The **Translate** tab sets what language Salin listens for.
 The overlay is the subtitle window that floats over everything, outside Salin's own window.
 
 - **Show overlay** turns it on or off. While it is on, subtitles are shown only there.
-- **Lock**: clicks go through the overlay to the video underneath. Unlock it to move or resize it: drag anywhere on it to move it, drag its edges to resize. A dashed outline shows while the mouse is over it.
+- **Lock**: clicks go through the overlay to the video underneath. Unlock it to move or resize it: drag anywhere on it to move it, drag its edges to resize. Only the subtitles are drawn, with no outline or hint text, so an empty overlay can't be seen. Start Translate (or leave a line showing) to find it.
 - **Live line** shows the sentence still being spoken, in its own colour. It only appears when the PC is fast enough.
 - **Text**: font (any installed Windows font), size, bold, italic, alignment, colour and opacity.
 - **Background**: a box behind each line, one box behind all lines, or none, with its colour and opacity.
@@ -59,7 +59,7 @@ The side panel has four parts: **People** (the cards), **Speakers** (voice isola
 
 ### Opening a file
 
-1. Open the **VoiceID** tab. The window grows to make room for the player; it goes back to its size when you leave the tab.
+1. Open the **VoiceID** tab. Salin never changes the window's size or shape for a tab; make it as big as you like, or maximize it. In a wide window the side panel sits beside the player. In a narrow one the video stays at the top and everything else, side panel included, scrolls under it.
 2. Press **Open…** and choose a video or audio file. Only its sound is used.
 3. Salin reads the file's sound (a bar shows the progress), then the video appears with the sound's waveform underneath.
 
@@ -221,7 +221,7 @@ The **Map** side panel shows every piece as a dot, coloured by speaker. Pieces t
 
 The **Settings** tab shows the audio source (the PC's whole sound output), the speech model, whether it runs on the graphics card (CUDA) or the processor (CPU), and the model download when it is missing.
 
-Salin remembers the translation mode, the manual language, every overlay option, the overlay's position and size, and the VoiceID matching settings. A damaged settings file is copied to `settings.damaged.json` and the defaults are used; Salin says so in the window. The same goes for `voiceid.json`.
+Salin remembers the window's size (and whether it was maximized), the translation mode, the manual language, every overlay option, the overlay's position and size, and the VoiceID matching settings. A damaged settings file is copied to `settings.damaged.json` and the defaults are used; Salin says so in the window. The same goes for `voiceid.json`.
 
 ## Speed
 

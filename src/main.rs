@@ -55,10 +55,17 @@ fn run() -> Result<()> {
         .with_context(|| format!("could not create the model folder at {}", model_dir.display()))?;
 
     let model_path = model::model_path(&model_dir);
+    // [Claude] 1.0.2: open the window the size it was left; every tab fits
+    // any size, so nothing changes it afterwards except the user.
+    let (saved_size, maximized) = match settings::load(&settings::settings_path(&app_dir)) {
+        settings::Loaded::Ok(saved) => (saved.window_size, saved.window_maximized),
+        _ => (None, false),
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([400.0, 640.0])
-            .with_min_inner_size([340.0, 420.0]),
+            .with_inner_size(window_size(saved_size))
+            .with_min_inner_size(MIN_WINDOW)
+            .with_maximized(maximized),
         ..Default::default()
     };
 
@@ -73,6 +80,18 @@ fn run() -> Result<()> {
     .map_err(|e| anyhow::anyhow!("the window could not be opened: {e}"))?;
 
     Ok(())
+}
+
+const DEFAULT_WINDOW: [f32; 2] = [400.0, 640.0];
+const MIN_WINDOW: [f32; 2] = [340.0, 420.0];
+
+/// The saved window size, or the default when there is none or it is not a
+/// sensible size (a hand-edited or damaged file).
+fn window_size(saved: Option<[f32; 2]>) -> [f32; 2] {
+    match saved {
+        Some([w, h]) if w.is_finite() && h.is_finite() && w >= MIN_WINDOW[0] && h >= MIN_WINDOW[1] && w <= 16_000.0 && h <= 16_000.0 => [w, h],
+        _ => DEFAULT_WINDOW,
+    }
 }
 
 // Cargo places the executable in target/debug or target/release. In that
@@ -125,6 +144,14 @@ mod tests {
             app_root_from_executable(&executable).unwrap(),
             PathBuf::from("E:/dev/programs/Salin")
         );
+    }
+
+    #[test]
+    fn saved_window_size_is_used_only_when_sensible() {
+        assert_eq!(window_size(Some([1300.0, 900.0])), [1300.0, 900.0]);
+        assert_eq!(window_size(None), DEFAULT_WINDOW);
+        assert_eq!(window_size(Some([100.0, 900.0])), DEFAULT_WINDOW);
+        assert_eq!(window_size(Some([f32::NAN, 900.0])), DEFAULT_WINDOW);
     }
 
     #[test]

@@ -696,7 +696,7 @@ mod native {
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn draw(graphics: *mut GpGraphics, w: f32, h: f32, scale: f32, s: &OverlaySettings, finals: &[super::ShownLine], partial: Option<&str>, hovered: bool) {
+    unsafe fn draw(graphics: *mut GpGraphics, w: f32, h: f32, scale: f32, s: &OverlaySettings, finals: &[super::ShownLine], partial: Option<&str>, _hovered: bool) {
         let mut texts: Vec<(String, [u8; 3])> = finals.iter().map(|(t, color)| (t.clone(), color.unwrap_or(s.text_color))).collect();
         if let Some(partial) = partial {
             texts.push((partial.to_owned(), s.live_color));
@@ -704,19 +704,9 @@ mod native {
 
         if !s.locked {
             // Almost invisible, but it makes the whole overlay draggable.
+            // [Claude] 1.0.2: no dashed outline and no hint text any more;
+            // only the subtitles themselves are drawn.
             unsafe { fill_rect(graphics, RectF { X: 0.0, Y: 0.0, Width: w, Height: h }, 0x0100_0000) };
-            if hovered || texts.is_empty() {
-                let mut pen = std::ptr::null_mut();
-                unsafe {
-                    GdipCreatePen1(argb([255, 255, 255], 0.55), (1.5 * scale).max(1.0), UnitPixel, &mut pen);
-                    GdipSetPenDashStyle(pen, DashStyleDash);
-                    GdipDrawRectangle(graphics, pen, 1.0, 1.0, w - 2.0, h - 2.0);
-                    GdipDeletePen(pen);
-                }
-            }
-            if texts.is_empty() {
-                texts.push(("Salin subtitles · drag to move, drag the edges to resize".to_owned(), [190, 195, 205]));
-            }
         }
         if texts.is_empty() {
             return;

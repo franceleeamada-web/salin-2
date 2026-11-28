@@ -1484,6 +1484,8 @@ impl SpeakerFinder {
                 let scrolls_lanes = groups.len() > LANES_SHOWN && !ui.input(|i| i.modifiers.shift);
                 if scroll != Vec2::ZERO && !ui.input(|i| i.modifiers.ctrl) && !scrolls_lanes {
                     actions.push(Action::Wheel { x: pos.x, left: rect.left(), width: rect.width(), scroll });
+                    // [Claude] 1.0.2: zooming the lanes must not also scroll the page.
+                    ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
                 }
             }
             if response.drag_started() {

@@ -1,4 +1,16 @@
-# Salin 1.0.1 — build status
+# Salin 1.0.2 — build status
+
+## What changed in 1.0.2
+
+- **The window never changes size or shape by itself.** The VoiceID tab no longer grows the window and shrinks it back (`fit_window_to_tab` and `VOICEID_WINDOW` are gone). Leaving VoiceID still pauses its player.
+- **The window opens the way it was left**: `Settings.window_size` (points, while not maximized) and `Settings.window_maximized`, read in `main.rs` before the window opens. A missing or unreasonable size falls back to 400 × 640. The minimum is still 340 × 420.
+- **Translate, Overlay, Settings and Guide** keep a 560-point column at the same left edge (`COLUMN_WIDTH`), so a maximized window no longer stretches them.
+- **VoiceID adapts to the window**: from 900 points wide the side panel sits beside the player; below 860 the video stays on top and the controls, timeline, lanes and side tools scroll under it at full width. The 40-point gap stops it flickering between the two. In the narrow layout the transport wraps (volume under the file name, speeds on their own row) and the wheel over the timeline or lanes zooms without scrolling the page.
+- **Subtitle overlay**: no dashed outline and no "drag to move" hint text. Only the subtitles are drawn, so an empty unlocked overlay can't be seen, but it can still be dragged.
+- Tests: the headless page test now also draws 880 × 600, 400 × 560 and 340 × 340, checks nothing is wider than the window, and checks the wide/narrow switch and its gap. New `saved_window_size_is_used_only_when_sensible`.
+
+
+# Salin 1.0.1
 
 ## What changed in 1.0.1
 

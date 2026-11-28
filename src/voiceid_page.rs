@@ -24,6 +24,12 @@ use std::time::Duration;
 const PEAK_SAMPLES: usize = SAMPLE_RATE / 100;
 const SELECTED: Color32 = Color32::from_rgb(0, 210, 245);
 const WARN: Color32 = Color32::from_rgb(225, 170, 102);
+/// [Claude] 1.0.2: page widths where the side panel moves beside the player
+/// (at or above WIDE_ENTER) and back under it (below WIDE_EXIT).
+const WIDE_ENTER: f32 = 900.0;
+const WIDE_EXIT: f32 = 860.0;
+/// [Claude] 1.0.2: below this width the volume goes under the file name.
+const TIGHT_TRANSPORT: f32 = 520.0;
 const BAD: Color32 = Color32::from_rgb(225, 112, 102);
 const GOOD: Color32 = Color32::from_rgb(145, 190, 150);
 
@@ -58,7 +64,7 @@ enum Job {
     TestDone(Result<Vec<TestLine>, String>),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Side {
     People,
     Matching,
@@ -80,6 +86,10 @@ enum Drag {
 pub struct VoiceIdPage {
     pub player: VideoPlayer,
     app_dir: PathBuf,
+    /// [Claude] 1.0.2: side panel beside the player (wide window) or the
+    /// tools stacked under it (narrow window). Changes only when the user
+    /// resizes the window, with a gap so it doesn't flicker at one width.
+    wide: bool,
     model_path: PathBuf,
     model: Arc<Mutex<Option<VoiceprintModel>>>,
     jobs_tx: Sender<Job>,
@@ -125,6 +135,7 @@ impl VoiceIdPage {
         Self {
             player: VideoPlayer::default(),
             app_dir,
+            wide: true,
             model_path,
             model,
             finder,
@@ -545,58 +556,91 @@ impl VoiceIdPage {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
 
-        egui::SidePanel::right("salin_voiceid_side")
-            .resizable(true)
-            .default_width(330.0)
-            .width_range(280.0..=480.0)
-            .frame(egui::Frame::none().fill(theme::panel_fill()).inner_margin(egui::Margin { left: 8.0, right: 2.0, top: 0.0, bottom: 0.0 }))
-            .show_inside(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    for (side, name) in [(Side::People, "People"), (Side::Speakers, "Speakers"), (Side::Map, "Map"), (Side::Matching, "Matching")] {
-                        if ui.selectable_label(self.side == side, name).clicked() {
-                            self.side = side;
-                        }
-                    }
+        let width = ui.available_width();
+        self.wide = if self.wide { width >= WIDE_EXIT } else { width >= WIDE_ENTER };
+
+        if self.wide {
+            egui::SidePanel::right("salin_voiceid_side")
+                .resizable(true)
+                .default_width(330.0)
+                .width_range(280.0..=480.0)
+                .frame(egui::Frame::none().fill(theme::panel_fill()).inner_margin(egui::Margin { left: 8.0, right: 2.0, top: 0.0, bottom: 0.0 }))
+                .show_inside(ui, |ui| {
+                    self.side_tabs(ui);
+                    egui::ScrollArea::vertical().id_salt("salin_voiceid_side_scroll").auto_shrink([false, false]).show(ui, |ui| {
+                        ui.set_max_width(ui.available_width() - 6.0);
+                        changed |= self.side_body(ui, store, settings, model_ready, download, &ctx);
+                    });
                 });
-                ui.separator();
-                egui::ScrollArea::vertical().id_salt("salin_voiceid_side_scroll").auto_shrink([false, false]).show(ui, |ui| {
+            egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::panel_fill())).show_inside(ui, |ui| {
+                let width = ui.available_width();
+                let test_height = if self.test_lines.is_empty() && self.testing.is_none() { 0.0 } else { 150.0 };
+                let lanes_height = self.finder.lanes_height();
+                let video_height = (ui.available_height() - 250.0 - test_height - lanes_height).min(width * 9.0 / 16.0).max(120.0);
+                self.video(ui, store, settings, Vec2::new(width, video_height));
+                changed |= self.player_area(ui, store, settings, model_ready);
+            });
+        } else {
+            // [Claude] 1.0.2 narrow window: the video stays at the top and
+            // everything else (controls, timeline, lanes, then the side tools)
+            // scrolls under it, the full width of the window.
+            egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::panel_fill())).show_inside(ui, |ui| {
+                let width = ui.available_width();
+                let video_height = (width * 9.0 / 16.0).min(ui.available_height() * 0.4).max(90.0);
+                self.video(ui, store, settings, Vec2::new(width, video_height));
+                egui::ScrollArea::vertical().id_salt("salin_voiceid_narrow_scroll").auto_shrink([false, false]).drag_to_scroll(false).show(ui, |ui| {
                     ui.set_max_width(ui.available_width() - 6.0);
-                    if !model_ready {
-                        download(ui);
-                    }
-                    if store.model_mismatch() {
-                        ui.label(RichText::new("These voiceprints were made with a different voiceprint model and can't be used. Add new clips to each card.").size(11.0).color(WARN));
-                        controls::section_divider(ui);
-                    }
-                    match self.side {
-                        Side::People => changed |= self.people(ui, store, model_ready),
-                        Side::Matching => matching_settings(ui, store, settings, self.finder.isolation_ready()),
-                        Side::Speakers => {
-                            let actions = self.finder.side(ui, store, &mut settings.find, model_ready);
-                            changed |= self.act(actions, store, &ctx);
-                        }
-                        Side::Map => {
-                            let actions = self.finder.map(ui, store, &settings.find);
-                            changed |= self.act(actions, store, &ctx);
-                        }
-                    }
+                    changed |= self.player_area(ui, store, settings, model_ready);
+                    controls::section_divider(ui);
+                    self.side_tabs(ui);
+                    changed |= self.side_body(ui, store, settings, model_ready, download, &ctx);
                 });
             });
-
-        egui::CentralPanel::default().frame(egui::Frame::none().fill(theme::panel_fill())).show_inside(ui, |ui| {
-            changed |= self.player_area(ui, store, settings, model_ready);
-        });
+        }
         changed
     }
 
-    fn player_area(&mut self, ui: &mut egui::Ui, store: &mut Store, settings: &MatchSettings, model_ready: bool) -> bool {
+    /// [Claude] 1.0.2: the People / Speakers / Map / Matching switch.
+    fn side_tabs(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (side, name) in [(Side::People, "People"), (Side::Speakers, "Speakers"), (Side::Map, "Map"), (Side::Matching, "Matching")] {
+                if ui.selectable_label(self.side == side, name).clicked() {
+                    self.side = side;
+                }
+            }
+        });
+        ui.separator();
+    }
+
+    /// [Claude] 1.0.2: the chosen side tool, beside or under the player.
+    fn side_body(&mut self, ui: &mut egui::Ui, store: &mut Store, settings: &mut MatchSettings, model_ready: bool, download: &mut dyn FnMut(&mut egui::Ui), ctx: &egui::Context) -> bool {
         let mut changed = false;
-        let width = ui.available_width();
-        let test_height = if self.test_lines.is_empty() && self.testing.is_none() { 0.0 } else { 150.0 };
-        let lanes_height = self.finder.lanes_height();
-        let video_height = (ui.available_height() - 250.0 - test_height - lanes_height).min(width * 9.0 / 16.0).max(120.0);
-        let (video_rect, _) = ui.allocate_exact_size(Vec2::new(width, video_height), Sense::hover());
+        if !model_ready {
+            download(ui);
+        }
+        if store.model_mismatch() {
+            ui.label(RichText::new("These voiceprints were made with a different voiceprint model and can't be used. Add new clips to each card.").size(11.0).color(WARN));
+            controls::section_divider(ui);
+        }
+        match self.side {
+            Side::People => changed |= self.people(ui, store, model_ready),
+            Side::Matching => matching_settings(ui, store, settings, self.finder.isolation_ready()),
+            Side::Speakers => {
+                let actions = self.finder.side(ui, store, &mut settings.find, model_ready);
+                changed |= self.act(actions, store, ctx);
+            }
+            Side::Map => {
+                let actions = self.finder.map(ui, store, &settings.find);
+                changed |= self.act(actions, store, ctx);
+            }
+        }
+        changed
+    }
+
+    /// The video with its badges and the "Reading the sound" card.
+    fn video(&mut self, ui: &mut egui::Ui, store: &Store, settings: &MatchSettings, size: Vec2) {
+        let (video_rect, _) = ui.allocate_exact_size(size, Sense::hover());
         video_player::render_video_canvas_at(ui, &mut self.player, video_rect);
         if self.player.is_active() && self.player.display_size().is_none() {
             ui.painter().text(video_rect.center(), Align2::CENTER_CENTER, "Sound only", FontId::proportional(14.0), theme::muted());
@@ -613,6 +657,13 @@ impl VoiceIdPage {
             ui.painter().rect_filled(bar, 0.0, theme::field_fill());
             ui.painter().rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * progress, bar.height())), 0.0, theme::accent());
         }
+    }
+
+    /// Everything under the video: transport, timeline, lanes, marks, Test.
+    fn player_area(&mut self, ui: &mut egui::Ui, store: &mut Store, settings: &MatchSettings, model_ready: bool) -> bool {
+        let mut changed = false;
+        let test_height = if self.test_lines.is_empty() && self.testing.is_none() { 0.0 } else { 150.0 };
+        let lanes_height = self.finder.lanes_height();
         ui.add_space(4.0);
         self.transport(ui);
         ui.add_space(2.0);
@@ -638,13 +689,21 @@ impl VoiceIdPage {
     }
 
     fn transport(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             if ui.button("Open…").on_hover_text("Open a video or audio file. Only its sound is used for VoiceID.").clicked() {
                 self.open_dialog();
             }
+            let tight = ui.available_width() < TIGHT_TRANSPORT;
             if let Some(media) = &self.media {
-                ui.label(RichText::new(&media.name).size(11.0).color(theme::muted())).on_hover_text(&media.name);
+                let name_room = if tight { ui.available_width() } else { (ui.available_width() - 306.0).max(40.0) };
+                ui.allocate_ui_with_layout(Vec2::new(name_room, 20.0), Layout::left_to_right(Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(&media.name).size(11.0).color(theme::muted())).truncate()).on_hover_text(&media.name);
+                });
+            }
+            if tight {
+                // [Claude] 1.0.2: a narrow window puts the volume on its own row.
+                ui.end_row();
             }
             let room = 300.0_f32.min(ui.available_width());
             ui.add_space((ui.available_width() - room).max(0.0));
@@ -663,7 +722,7 @@ impl VoiceIdPage {
                 });
             });
         });
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
             let active = self.player.is_active();
             let (now, duration, ..) = self.player.playback_info();
@@ -692,10 +751,21 @@ impl VoiceIdPage {
                 }
             });
             ui.label(RichText::new(format!("{} / {}", clock_fine(now), clock(duration))).monospace().size(11.0));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            // [Claude] 1.0.2: in a narrow window the speeds get their own row,
+            // slowest first; in a wide one they sit on the right as before.
+            let tight = ui.available_width() < 190.0;
+            if tight {
+                ui.end_row();
+            }
+            let layout = if tight { Layout::left_to_right(Align::Center) } else { Layout::right_to_left(Align::Center) };
+            let mut speeds = [2.0, 1.5, 1.0, 0.75, 0.5, 0.25];
+            if tight {
+                speeds.reverse();
+            }
+            ui.with_layout(layout, |ui| {
                 ui.add_enabled_ui(active, |ui| {
                     let speed = self.player.speed();
-                    for choice in [2.0, 1.5, 1.0, 0.75, 0.5, 0.25] {
+                    for choice in speeds {
                         let label = format!("{choice}×");
                         if ui.selectable_label((speed - choice).abs() < 0.01, label).on_hover_text("Playback speed").clicked() {
                             let r = self.player.set_speed(choice);
@@ -818,6 +888,11 @@ impl VoiceIdPage {
             }
             let (scroll, shift, ctrl) = ui.input(|i| (i.raw_scroll_delta, i.modifiers.shift, i.modifiers.ctrl));
             self.wheel(pos.x, rect.left(), rect.width(), scroll, shift, ctrl);
+            // [Claude] 1.0.2: the wheel zooms here; it must not also scroll
+            // the page in a narrow window.
+            if scroll != Vec2::ZERO && !ctrl {
+                ui.input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+            }
         }
         if response.drag_started() {
             // Where the button went down, not where the drag was noticed.
@@ -981,7 +1056,7 @@ impl VoiceIdPage {
         let matcher = Matcher::new(store, settings);
         let now = self.player.playback_info().0;
         let mut play: Option<(f64, f64)> = None;
-        egui::ScrollArea::vertical().id_salt("salin_voiceid_test").auto_shrink([false, false]).max_height(ui.available_height()).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("salin_voiceid_test").auto_shrink([false, false]).max_height(if self.wide { ui.available_height() } else { 220.0 }).show(ui, |ui| {
             for line in &self.test_lines {
                 let current = now >= line.start && now < line.end;
                 let (text, color) = match line.print.as_ref().map(|p| matcher.compare(p)) {
@@ -1411,7 +1486,7 @@ mod tests {
         let mut time = 0.0;
         for side in [Side::People, Side::Speakers, Side::Map, Side::Matching] {
             page.side = side;
-            for size in [Vec2::new(1240.0, 820.0), Vec2::new(900.0, 560.0), Vec2::new(1920.0, 1080.0), Vec2::new(300.0, 200.0)] {
+            for size in [Vec2::new(1240.0, 820.0), Vec2::new(900.0, 560.0), Vec2::new(1920.0, 1080.0), Vec2::new(880.0, 600.0), Vec2::new(400.0, 560.0), Vec2::new(340.0, 340.0), Vec2::new(300.0, 200.0)] {
                 for _ in 0..3 {
                     time += 0.05;
                     let input = egui::RawInput {
@@ -1420,14 +1495,35 @@ mod tests {
                         events: vec![egui::Event::PointerMoved(Pos2::new(size.x * 0.4, size.y * 0.75))],
                         ..Default::default()
                     };
+                    let mut used = 0.0_f32;
                     let _ = ctx.run(input, |ctx| {
                         egui::CentralPanel::default().show(ctx, |ui| {
                             page.show(ui, &mut store, &mut settings, true, &mut |_ui| {});
+                            used = ui.min_rect().width();
                         });
                     });
+                    // [Claude] 1.0.2: nothing pushes past the window's width.
+                    if size.x >= 340.0 {
+                        assert!(used <= size.x + 0.5, "{side:?} at {size:?} is {used} wide");
+                    }
                 }
             }
         }
+        // Wide and narrow, with a gap between so it doesn't flicker.
+        let mut layout_at = |width: f32| {
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 700.0))), ..Default::default() };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    page.show(ui, &mut store, &mut settings, true, &mut |_ui| {});
+                });
+            });
+            page.wide
+        };
+        assert!(layout_at(1240.0));
+        assert!(layout_at(890.0));
+        assert!(!layout_at(840.0));
+        assert!(!layout_at(890.0));
+        assert!(layout_at(960.0));
         page.cleanup();
         let _ = std::fs::remove_dir_all(&dir);
     }

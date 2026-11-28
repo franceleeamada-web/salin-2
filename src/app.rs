@@ -32,9 +32,10 @@ enum Tab {
     Guide,
 }
 
-/// [Claude] 1.0.0: the VoiceID page needs room for the player; the window
-/// grows to at least this while it is open and goes back afterwards.
-const VOICEID_WINDOW: [f32; 2] = [1240.0, 820.0];
+/// [Claude] 1.0.2: the widest the Translate, Overlay, Settings and Guide
+/// tabs get. In a bigger or maximized window they keep this width, at the
+/// same left edge, instead of stretching. VoiceID uses the whole window.
+const COLUMN_WIDTH: f32 = 560.0;
 
 pub struct SalinApp {
     model_path: PathBuf,
@@ -94,9 +95,10 @@ pub struct SalinApp {
     voice_download_handle: Option<JoinHandle<()>>,
     voice_page: VoiceIdPage,
     guide: guide::GuideState,
-    /// The window size before the VoiceID page made it bigger.
-    compact_size: Option<Vec2>,
     last_tab: Tab,
+    /// [Claude] 1.0.2: the window as the user left it, saved in settings.
+    window_size: Option<[f32; 2]>,
+    window_maximized: bool,
 }
 
 impl SalinApp {
@@ -130,6 +132,7 @@ impl SalinApp {
         let voice_model_path = model_dir.join(model::VOICEPRINT.file);
         let voice_model_ready = model::file_is_ready(&model::VOICEPRINT, &voice_model_path);
         let voice_settings = saved.voiceid.clone();
+        let (saved_window_size, saved_window_maximized) = (saved.window_size, saved.window_maximized);
         let matcher = Arc::new(RwLock::new(Matcher::new(&voice_store, &voice_settings)));
         let voice_page = VoiceIdPage::new(data_dir.clone(), voice_model_path.clone());
         let (events_tx, events_rx) = mpsc::channel();
@@ -203,8 +206,9 @@ impl SalinApp {
             voice_download_handle: None,
             voice_page,
             guide: guide::GuideState::default(),
-            compact_size: None,
             last_tab: Tab::Translate,
+            window_size: saved_window_size,
+            window_maximized: saved_window_maximized,
         }
     }
 
@@ -535,28 +539,41 @@ impl SalinApp {
         self.matcher_settings = self.voice_settings.clone();
     }
 
-    /// Grows the window for the VoiceID page and puts it back afterwards.
-    fn fit_window_to_tab(&mut self, ctx: &egui::Context) {
+    /// [Claude] 1.0.2: leaving the VoiceID tab pauses its player. The
+    /// window is never resized for a tab; every tab fits whatever size the
+    /// user gives the window.
+    fn leave_voiceid_tab(&mut self) {
         if self.tab == self.last_tab {
             return;
         }
-        let size = ctx.input(|i| i.viewport().inner_rect.map(|r| r.size()));
-        if self.tab == Tab::VoiceId {
-            if let Some(size) = size {
-                if size.x < VOICEID_WINDOW[0] || size.y < VOICEID_WINDOW[1] {
-                    self.compact_size = Some(size);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::new(size.x.max(VOICEID_WINDOW[0]), size.y.max(VOICEID_WINDOW[1]))));
-                }
-            }
-        } else if self.last_tab == Tab::VoiceId {
-            if let Some(compact) = self.compact_size.take() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(compact));
-            }
-            if !self.voice_page.player.is_paused() {
-                let _ = self.voice_page.player.pause();
+        if self.last_tab == Tab::VoiceId && !self.voice_page.player.is_paused() {
+            if let Err(error) = self.voice_page.player.pause() {
+                self.warning = Some(format!("The VoiceID player could not be paused: {error}"));
             }
         }
         self.last_tab = self.tab;
+    }
+
+    /// [Claude] 1.0.2: remembers the window size (while not maximized or
+    /// minimized) and whether it is maximized, so it opens that way again.
+    fn track_window(&mut self, ctx: &egui::Context) {
+        let (inner, maximized, minimized) = ctx.input(|i| {
+            let viewport = i.viewport();
+            (viewport.inner_rect, viewport.maximized, viewport.minimized)
+        });
+        if minimized == Some(true) {
+            return;
+        }
+        if let Some(maximized) = maximized {
+            self.window_maximized = maximized;
+        }
+        if !self.window_maximized {
+            if let Some(rect) = inner {
+                if rect.width() >= 1.0 && rect.height() >= 1.0 {
+                    self.window_size = Some([rect.width().round(), rect.height().round()]);
+                }
+            }
+        }
     }
 
     fn overlay_enabled(&self) -> bool {
@@ -663,14 +680,17 @@ impl SalinApp {
                     .id_salt(("salin_tab_scroll", self.tab as u8))
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.set_max_width(ui.available_width());
-                        match self.tab {
-                            Tab::Translate => self.translate_tab(ui),
-                            Tab::Overlay => self.overlay_tab(ui),
-                            Tab::Settings => self.settings_tab(ui),
-                            Tab::Guide => guide::show(ui, &mut self.guide),
-                            Tab::Transcript | Tab::VoiceId => {}
-                        }
+                        let width = ui.available_width().min(COLUMN_WIDTH);
+                        ui.vertical(|ui| {
+                            ui.set_max_width(width);
+                            match self.tab {
+                                Tab::Translate => self.translate_tab(ui),
+                                Tab::Overlay => self.overlay_tab(ui),
+                                Tab::Settings => self.settings_tab(ui),
+                                Tab::Guide => guide::show(ui, &mut self.guide),
+                                Tab::Transcript | Tab::VoiceId => {}
+                            }
+                        });
                     });
             });
     }
@@ -919,6 +939,8 @@ impl SalinApp {
             overlay_position: position.or(self.saved_settings.overlay_position),
             overlay_size: size.or(self.saved_settings.overlay_size),
             voiceid: self.voice_settings.clone(),
+            window_size: self.window_size,
+            window_maximized: self.window_maximized,
         }
     }
 
@@ -1009,7 +1031,8 @@ impl eframe::App for SalinApp {
         self.show_top_bar(ctx);
         self.show_bottom_bar(ctx);
         self.show_main(ctx);
-        self.fit_window_to_tab(ctx);
+        self.leave_voiceid_tab();
+        self.track_window(ctx);
         if self.voice_settings != self.matcher_settings {
             self.rebuild_matcher();
         }

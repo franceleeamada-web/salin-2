@@ -23,6 +23,11 @@ pub struct Settings {
     pub overlay_size: Option<[f32; 2]>,
     /// [Claude] 1.0.0: VoiceID matching and label settings.
     pub voiceid: MatchSettings,
+    /// [Claude] 1.0.2: the main window's size in points (while not
+    /// maximized) and whether it was maximized. Salin never resizes its window
+    /// itself; it opens the way it was left.
+    pub window_size: Option<[f32; 2]>,
+    pub window_maximized: bool,
 }
 
 impl Default for Settings {
@@ -35,6 +40,8 @@ impl Default for Settings {
             overlay_position: None,
             overlay_size: None,
             voiceid: MatchSettings::default(),
+            window_size: None,
+            window_maximized: false,
         }
     }
 }
