@@ -12,6 +12,11 @@
 
 # Salin 1.0.1
 
+## Build speed (1.0.2, 2026-11-27)
+
+- [Claude] `Build-Salin.ps1` remembers which CMake generator built CUDA on this PC (`target\salin-cuda-generator.txt`) and goes straight to it next time. On the desktop the Visual Studio generator always fails (no CUDA Visual Studio integration) and Ninja works; before, every build tried Visual Studio first and cleaned Whisper twice, so each build compiled Whisper's CUDA code from scratch (10+ minutes). Now the Ninja-built Whisper is kept. If Ninja fails later, the marker is removed and the old order runs (Visual Studio, then Ninja, then CPU).
+- Checked on the desktop in a separate clone: first build 8.5 min (Visual Studio failed, Ninja built, marker written), second build after a source change 1.0 min, both "Backend: NVIDIA CUDA".
+
 ## What changed in 1.0.1
 
 - **Find speakers** (`src/diarize.rs`): pyannote segmentation 3.0 (MIT, ONNX by sherpa-onnx, 6 MB, SHA-256 checked) on 10 s windows (step 5 / 2.5 / 1 s for Fast / Normal / Fine), WeSpeaker voiceprints per local speaker (overlap frames left out when ≥ 1 s of clean speech remains), average-linkage clustering on cosine distance with a nearest-neighbour chain (merge tree made once; cut at a distance from Strictness or at a fixed speaker count; more than 3000 voiceprints are grouped from an even sample), frame-by-frame stitching as in sherpa-onnx's `speaker-diarization-onnx.py`, then pieces with Fill gaps / Shortest / Padding / Smallest (small speakers go to Unsorted). Overlaps are reported separately.
