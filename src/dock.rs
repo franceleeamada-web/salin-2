@@ -44,9 +44,11 @@ pub enum PanelTab {
     Transcript,
     Settings,
     Guide,
+    /// [Claude] 1.0.6: the song library.
+    Songs,
 }
 
-pub const ALL_TABS: [PanelTab; 10] = [
+pub const ALL_TABS: [PanelTab; 11] = [
     PanelTab::Media,
     PanelTab::People,
     PanelTab::Speakers,
@@ -57,6 +59,7 @@ pub const ALL_TABS: [PanelTab; 10] = [
     PanelTab::Transcript,
     PanelTab::Settings,
     PanelTab::Guide,
+    PanelTab::Songs,
 ];
 
 impl PanelTab {
@@ -72,6 +75,7 @@ impl PanelTab {
             PanelTab::Transcript => "Transcript",
             PanelTab::Settings => "Settings",
             PanelTab::Guide => "Guide",
+            PanelTab::Songs => "Songs",
         }
     }
 
@@ -87,6 +91,7 @@ impl PanelTab {
             PanelTab::Transcript => "Every translated line (hidden while the overlay shows the subtitles).",
             PanelTab::Settings => "Audio, engine and model status.",
             PanelTab::Guide => "What every button and setting does.",
+            PanelTab::Songs => "The songs Salin has heard: their lyrics, names and exports.",
         }
     }
 
@@ -120,6 +125,8 @@ struct SavedDock {
     split_quarters: Option<f32>,
     half_right: bool,
     focus: usize,
+    /// [Claude] 1.0.6: the layout already knows the Songs tab (saved from 1.0.6 on).
+    songs_tab: bool,
 }
 
 impl From<SavedDock> for DockState {
@@ -154,6 +161,11 @@ impl From<SavedDock> for DockState {
         if let Some(x) = s.split {
             d.split = x;
         }
+        // [Claude] 1.0.6: a layout from before the Songs tab gets it in its
+        // own place (a later layout without it had it closed on purpose).
+        if !s.songs_tab && d.find(PanelTab::Songs).is_none() {
+            d.panels[PanelTab::Songs.home()].push(PanelTab::Songs);
+        }
         d.sanitize();
         d
     }
@@ -177,6 +189,9 @@ pub struct DockState {
     /// A half filling the window (double-click a tab); not saved.
     #[serde(skip)]
     pub maximized: Option<usize>,
+    /// [Claude] 1.0.6: always saved as true, so a layout with Songs closed
+    /// stays that way.
+    songs_tab: bool,
 }
 
 impl Default for DockState {
@@ -185,7 +200,7 @@ impl Default for DockState {
             panels: [
                 vec![PanelTab::Media],
                 vec![PanelTab::People, PanelTab::Speakers, PanelTab::Map, PanelTab::Matching],
-                vec![PanelTab::Translate, PanelTab::Overlay, PanelTab::Transcript, PanelTab::Settings, PanelTab::Guide],
+                vec![PanelTab::Translate, PanelTab::Overlay, PanelTab::Transcript, PanelTab::Songs, PanelTab::Settings, PanelTab::Guide],
             ],
             active: [0; PANELS],
             split: 0.5,
@@ -193,6 +208,7 @@ impl Default for DockState {
             half_right: false,
             focus: 0,
             maximized: None,
+            songs_tab: true,
         }
     }
 }
@@ -671,10 +687,15 @@ mod tests {
         let d: DockState = serde_json::from_str(json).unwrap();
         assert_eq!(d.panels[0], vec![PanelTab::Media, PanelTab::Guide]);
         assert_eq!(d.panels[1], vec![PanelTab::People, PanelTab::Speakers, PanelTab::Map, PanelTab::Matching]);
-        assert_eq!(d.panels[2], vec![PanelTab::Translate, PanelTab::Overlay, PanelTab::Transcript, PanelTab::Settings]);
+        assert_eq!(d.panels[2], vec![PanelTab::Translate, PanelTab::Overlay, PanelTab::Transcript, PanelTab::Settings, PanelTab::Songs], "a layout from before 1.0.6 gets the Songs tab");
         assert_eq!(d.active_tab(2), Some(PanelTab::Translate), "the front tab stays in front");
         assert_eq!(d.split, 0.62);
         assert!(!d.half_right);
+        // [Claude] 1.0.6: a layout saved with Songs closed keeps it closed.
+        let mut closed = DockState::default();
+        closed.close(PanelTab::Songs);
+        let back: DockState = serde_json::from_str(&serde_json::to_string(&closed).unwrap()).unwrap();
+        assert_eq!(back.find(PanelTab::Songs), None);
         // Something that cannot be read at all gives the default layout, not an error.
         let mut de = serde_json::Deserializer::from_str(r#"{"panels":"nonsense"}"#);
         assert_eq!(lenient(&mut de).unwrap(), DockState::default());

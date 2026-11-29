@@ -31,6 +31,8 @@ const GOOD: Color32 = Color32::from_rgb(145, 190, 150);
 
 struct Media {
     name: String,
+    /// [Claude] 1.0.6: the file (for Get lyrics and saving lyrics beside it).
+    path: PathBuf,
     samples: Arc<Vec<f32>>,
     /// Per 10 ms: lowest, highest and average loudness (RMS).
     peaks: Vec<(f32, f32, f32)>,
@@ -298,7 +300,7 @@ impl VoiceIdPage {
                     .collect();
                 let duration = samples.len() as f64 / SAMPLE_RATE as f64;
                 let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                Media { name, samples: Arc::new(samples), peaks, duration }
+                Media { name, path: path.clone(), samples: Arc::new(samples), peaks, duration }
             });
             let _ = jobs.send(Job::Decoded { path, result });
         });
@@ -686,6 +688,11 @@ impl VoiceIdPage {
 
     /// [Claude] 1.0.1: deletes VoiceID's temporary files (call after the
     /// player has shut down).
+    /// [Claude] 1.0.6: the file open under Media and its sound (16 kHz mono).
+    pub fn media_file(&self) -> Option<(PathBuf, Arc<Vec<f32>>)> {
+        self.media.as_ref().map(|m| (m.path.clone(), m.samples.clone()))
+    }
+
     pub fn cleanup(&mut self) {
         self.finder.delete_preview();
     }
@@ -726,7 +733,8 @@ impl VoiceIdPage {
 
     /// [Claude] 1.0.3: the Media tab: the video fills the top of the panel;
     /// the controls, timeline, speaker lanes and Test scroll under it.
-    pub fn media_tab(&mut self, ui: &mut egui::Ui, store: &mut Store, settings: &MatchSettings, model_ready: bool) -> bool {
+    /// [Claude] 1.0.6: extra draws the song lyrics row under the controls.
+    pub fn media_tab(&mut self, ui: &mut egui::Ui, store: &mut Store, settings: &MatchSettings, model_ready: bool, extra: &mut dyn FnMut(&mut egui::Ui)) -> bool {
         let mut changed = false;
         let inner = ui.max_rect().shrink2(Vec2::new(8.0, 6.0));
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner), |ui| {
@@ -738,7 +746,7 @@ impl VoiceIdPage {
             self.video(ui, store, settings, Vec2::new(width, video_height));
             egui::ScrollArea::vertical().id_salt("salin_media_scroll").auto_shrink([false, false]).drag_to_scroll(false).show(ui, |ui| {
                 ui.set_max_width(width);
-                changed |= self.player_area(ui, store, settings, model_ready);
+                changed |= self.player_area(ui, store, settings, model_ready, extra);
             });
         });
         changed
@@ -785,7 +793,7 @@ impl VoiceIdPage {
     }
 
     /// Everything under the video: transport, timeline, lanes, marks, Test.
-    fn player_area(&mut self, ui: &mut egui::Ui, store: &mut Store, settings: &MatchSettings, model_ready: bool) -> bool {
+    fn player_area(&mut self, ui: &mut egui::Ui, store: &mut Store, settings: &MatchSettings, model_ready: bool, extra: &mut dyn FnMut(&mut egui::Ui)) -> bool {
         let mut changed = false;
         let test_height = if self.test_lines.is_empty() && self.testing.is_none() { 0.0 } else { 150.0 };
         let lanes_height = self.finder.lanes_height();
@@ -809,6 +817,7 @@ impl VoiceIdPage {
         if let Some((text, color)) = &self.message {
             ui.label(RichText::new(text).size(11.0).color(*color));
         }
+        extra(ui);
         if test_height > 0.0 {
             controls::section_divider(ui);
             self.test_panel(ui, store, settings);
@@ -1810,7 +1819,7 @@ mod tests {
             })
             .collect();
         let samples = Arc::new(samples);
-        page.media = Some(Media { name: "test.wav".to_owned(), samples: samples.clone(), peaks, duration: 30.0 });
+        page.media = Some(Media { name: "test.wav".to_owned(), path: dir.join("test.wav"), samples: samples.clone(), peaks, duration: 30.0 });
         page.view_len = 30.0;
         let mut settings = MatchSettings::default();
         settings.find.isolate = false;
@@ -1869,7 +1878,7 @@ mod tests {
                         egui::CentralPanel::default().show(ctx, |ui| {
                             match tab {
                                 0 => {
-                                    page.media_tab(ui, &mut store, &settings, true);
+                                    page.media_tab(ui, &mut store, &settings, true, &mut |_| {});
                                 }
                                 1 => {
                                     page.people_tab(ui, &mut store, &settings, true);

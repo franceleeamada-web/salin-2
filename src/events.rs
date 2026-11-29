@@ -9,6 +9,17 @@ pub enum TranslationMode {
     Manual,
 }
 
+/// [Claude] 1.0.6: Music mode: lyrics of songs (On), off (speech only), or
+/// on by itself while a song plays (Auto).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MusicSwitch {
+    #[default]
+    Off,
+    On,
+    Auto,
+}
+
 #[derive(Clone, Debug)]
 pub struct TranscriptEntry {
     pub start: Duration,
@@ -47,4 +58,7 @@ pub enum UiEvent {
     VoiceModelError(String),
     Error(String),
     SessionStopped,
+    /// [Claude] 1.0.6: Music mode is on or off; the song heard now and
+    /// whether it came from the library.
+    Music { active: bool, song: Option<String>, known: bool },
 }

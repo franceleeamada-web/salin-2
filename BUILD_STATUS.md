@@ -1,3 +1,32 @@
+# Salin 1.0.6 — work in progress (handed off 2026-11-29)
+
+Not finished. Franz asked to save the work here and continue in a new thread that uses the subagents (audit, advisor).
+
+## What 1.0.6 is (agreed with Franz)
+
+- **Music switch** Off / On / Auto (Translate tab, saved as `Settings.music`, shared with the engine through an `AtomicU8` so a change applies at once). Auto: voice isolation judges how much of the last 4 s is music, every 3 s; a song already in the library also switches it on. The top bar shows "♪ Music mode · Song N".
+- **Music mode** (`src/engine.rs` `MusicWorker`): the last 45 s of sound are kept; the singing is separated from the music in 5 s blocks (`music::VocalStream`), cut into lines by Silero VAD on the voices, and written out by Whisper Large-v3 when installed (else the model in use). Lines start with ♪. Speech phrases are dropped while it is on. Sung lines: no-speech limit 0.85, ♪ notes stripped (`clean_lyric`), whole looped lines (up to 24 words) kept once, at most 8 tokens a second + 24 (stops loops and their retries).
+- **Song library** (`src/songs.rs`): one file per song, `songs\song-N.json`: landmark fingerprint (6 bytes a number, base64) and the lines with their times and takes. No sound. "Song N" names. A line shows the wording heard most often; two agreeing takes = settled; a hand edit is always shown and never replaced. Damaged files are renamed `.damaged.json` and reported.
+- **Live tracking** (`src/music.rs` `SongTracker`): records a new song (kept after 2 lines with words and 20 s), recognises a known song from 5–8 s of sound (checked every 2 s), shows its saved lines on time, re-hears unsettled lines when idle, joins a recording into a known song when it turns out to be one, ends a song after 4 s of silence.
+- **Get lyrics** (`src/lyrics.rs`): for a file open under Media, in the background without playing it: fingerprint, isolate, find lines (the library's own lines first), 3 decode passes (GPU: beam full window / greedy / beam with some music; CPU: greedy / greedy with some music / beam), save to the library.
+- **Songs tab + lyrics row under Media** (`src/songs_page.rs`): list (settled count, heard count), rename, edit lines (double-click, ↺ undoes an edit), delete with Undo, Save LRC/SRT. Under Media: Get lyrics with progress/Stop, "Save beside the file" (.lrc for audio, .srt for video; asks inline before replacing), "Write into the file" (lofty; MP3/FLAC/M4A/OGG/Opus/AAC; the original is copied to `<file>.salin-original` first unless one is already there).
+- Dock: new `PanelTab::Songs` (bottom quarter). Layouts saved before 1.0.6 get it; a 1.0.6 layout with it closed stays closed (`songs_tab` marker).
+- New dependency: `lofty 0.25.5` (MIT OR Apache-2.0) for writing lyrics tags.
+
+## Verified so far (laptop, CPU build, no CUDA)
+
+- `cargo test --release`: 81 passed, 0 failed, 10 ignored (before the last edits to the engine test; rerun).
+- New unit tests: fingerprint finds a song and its place from an 8 s noisy, quieter clip; other music, hiss and silence do not match; 4 min fingerprint under 150 KB; part-of-song prints equal the whole song's; takes settle, edits win; joining a later recording; library save/load/damaged file/delete/Undo; LRC/SRT; tracker records a song then recognises it within 8 s and shows the due line on time with plays = 1; short music not kept; Auto detector on/off; vocal blocks in order; dock layouts; Songs tab and lyrics row draw headless at 3 sizes.
+- Real models (ignored test `lyrics::tests::get_lyrics_on_a_real_song`): a made-up 26 s "song" (Windows TTS voice over synthetic chords and beat), Whisper Medium on the CPU, isolation and Silero: all 4 lines word-perfect and settled; 79 s for 26 s of song (about 3× its length); a second run found the same song (offset 0) and finished in about 2 s. Found and fixed on the way: a release-build u64 underflow in the first recognition check, a self-match during recording that counted an extra play, and Whisper looping a 10-word line 18 times (66 s for one line) before the token limit.
+
+## Not done yet
+
+- `engine::tests::music_mode_live_twice` (ignored; live Music mode, song played twice at real time) was written and was running at hand-off; its result is not in yet. Run it: SALIN_TEST_MODEL (ggml-medium.bin), SALIN_TEST_SONG (16 kHz mono WAV), SALIN_TEST_MODELS (folder with silero_vad.onnx and both spleeter files), optional SALIN_TEST_MUSIC=auto.
+- An advisor review of the diff was started but its findings were not read. Run audit, then advisor, on the final diff (Franz's rule for complex tasks; the plan was not reviewed by the advisor first).
+- Docs: GUIDE.md section "Songs and lyrics" (and add it to `guide_has_the_main_sections`), README 1.0.6 notes, THIRD_PARTY.md (lofty). Version line in README/Cargo (sync_version.ps1 sets Cargo.toml from the branch at build).
+- Not checked: on screen, a real song, Large-v3 (not on the laptop), the CUDA build, Write into the file on real MP3/FLAC/M4A files, Auto on real content (talk shows with background music).
+- Local build note: the laptop needs LIBCLANG_PATH=E:\dev\toolchains\tmp\libclang\libclang-18.1.1.data\platlib\clang\native (no Visual Studio Clang tools installed).
+
 # Salin 1.0.5 — build status
 
 ## What changed in 1.0.5

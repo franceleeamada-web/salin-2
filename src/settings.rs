@@ -1,4 +1,4 @@
-use crate::events::TranslationMode;
+use crate::events::{MusicSwitch, TranslationMode};
 use crate::overlay::OverlaySettings;
 use crate::voiceid::MatchSettings;
 use anyhow::{Context, Result};
@@ -35,6 +35,8 @@ pub struct Settings {
     /// layout loads as the nearest layout, never failing the whole file.
     #[serde(deserialize_with = "crate::dock::lenient")]
     pub dock: crate::dock::DockState,
+    /// [Claude] 1.0.6: Music mode (Off when missing, as before).
+    pub music: MusicSwitch,
 }
 
 impl Default for Settings {
@@ -51,6 +53,7 @@ impl Default for Settings {
             window_size: None,
             window_maximized: false,
             dock: crate::dock::DockState::default(),
+            music: MusicSwitch::Off,
         }
     }
 }

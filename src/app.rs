@@ -2,9 +2,13 @@ use crate::audio;
 use crate::controls;
 use crate::dock::{self, DockState, PanelTab};
 use crate::engine;
-use crate::events::{TranscriptEntry, TranslationMode, UiEvent};
+use crate::events::{MusicSwitch, TranscriptEntry, TranslationMode, UiEvent};
 use crate::guide;
+use crate::lyrics;
 use crate::model;
+use crate::music;
+use crate::songs::{self, Library};
+use crate::songs_page::SongsPage;
 use crate::overlay::{self, BackgroundStyle, OverlaySettings, OverlayState, SharedOverlay, TextAlign};
 use crate::settings::{self, Settings};
 use crate::theme;
@@ -13,7 +17,7 @@ use crate::voiceid::{self, MatchSettings, Matcher, Store};
 use crate::voiceid_page::{self, VoiceIdPage};
 use eframe::egui::{self, Align, Color32, FontId, Layout, RichText, Stroke, Vec2};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
@@ -90,6 +94,15 @@ pub struct SalinApp {
     /// [Claude] 1.0.2: the window as the user left it, saved in settings.
     window_size: Option<[f32; 2]>,
     window_maximized: bool,
+    /// [Claude] 1.0.6: Music mode is on now: the song heard and whether it
+    /// came from the library.
+    music_now: Option<(Option<String>, bool)>,
+    /// [Claude] 1.0.6: the Music switch (saved), shared with the engine so a
+    /// change applies at once.
+    music_switch: MusicSwitch,
+    music_flag: Arc<AtomicU8>,
+    /// [Claude] 1.0.6: the song library and the Songs tab.
+    songs: SongsPage,
 }
 
 impl SalinApp {
@@ -129,6 +142,14 @@ impl SalinApp {
         saved_dock.sanitize();
         let matcher = Arc::new(RwLock::new(Matcher::new(&voice_store, &voice_settings)));
         let voice_page = VoiceIdPage::new(data_dir.clone(), voice_model_path.clone());
+        let songs = SongsPage::new(Library::load(songs::folder(&data_dir)));
+        if let Some(problem) = songs.load_problems() {
+            warning = Some(match warning {
+                Some(before) => format!("{before} {problem}"),
+                None => problem,
+            });
+        }
+        let music_switch = saved.music;
         let (events_tx, events_rx) = mpsc::channel();
         let mut languages = Vec::new();
         for id in 0..=whisper_rs::get_lang_max_id() {
@@ -203,6 +224,10 @@ impl SalinApp {
             media_was_shown: false,
             window_size: saved_window_size,
             window_maximized: saved_window_maximized,
+            music_now: None,
+            music_flag: Arc::new(AtomicU8::new(music::switch_value(music_switch))),
+            music_switch,
+            songs,
         }
     }
 
@@ -307,7 +332,9 @@ impl SalinApp {
                         stop.store(true, Ordering::Relaxed);
                     }
                 }
+                UiEvent::Music { active, song, known } => self.music_now = active.then_some((song, known)),
                 UiEvent::SessionStopped => {
+                    self.music_now = None;
                     self.running = false;
                     self.starting = false;
                     self.stop_flag = None;
@@ -406,6 +433,14 @@ impl SalinApp {
         let manual = self.manual_language.clone();
         let events = self.events_tx.clone();
         let thread_stop = stop.clone();
+        // [Claude] 1.0.6: Music mode writes lyrics with Large-v3 when it is installed.
+        let music_setup = engine::MusicSetup {
+            switch: self.music_flag.clone(),
+            library: self.songs.library.clone(),
+            isolation: crate::speakers::SpeakerFinder::isolation_paths(&self.model_dir),
+            lyrics_model: (self.whisper_model != model::WhisperModel::LargeV3 && model::WhisperModel::LargeV3.is_ready(&self.model_dir)).then(|| model::WhisperModel::LargeV3.path(&self.model_dir)),
+        };
+        self.music_now = None;
         let voice = self.voice_model_ready.then(|| engine::VoiceSetup {
             model_path: self.voice_model_path.clone(),
             matcher: self.matcher.clone(),
@@ -422,6 +457,7 @@ impl SalinApp {
                     events.clone(),
                     thread_stop.clone(),
                     voice,
+                    music_setup,
                 ) {
                     let _ = events.send(UiEvent::Error(format!("Translation engine failed: {error:#}")));
                     thread_stop.store(true, Ordering::Relaxed);
@@ -594,6 +630,15 @@ impl SalinApp {
                     };
                     ui.label(RichText::new(text).size(10.0).color(color));
                 }
+                // [Claude] 1.0.6: Music mode, and the song if it is known.
+                if let Some((song, known)) = &self.music_now {
+                    let text = match (song, known) {
+                        (Some(name), true) => format!("♪ Music mode · {name} (from the song library)"),
+                        (Some(name), false) => format!("♪ Music mode · {name} (being saved)"),
+                        (None, _) => "♪ Music mode · writing out the song".to_owned(),
+                    };
+                    ui.label(RichText::new(text).size(10.0).strong().color(theme::accent()));
+                }
             });
     }
 
@@ -673,8 +718,13 @@ impl SalinApp {
         let mut changed = false;
         match t {
             PanelTab::Media => {
-                changed |= self.voice_page.media_tab(ui, &mut self.voice_store, &self.voice_settings, self.voice_model_ready);
+                // [Claude] 1.0.6: the song lyrics row under the controls.
+                let media = self.voice_page.media_file();
+                let make_job = self.lyrics_job_maker();
+                let songs = &mut self.songs;
+                changed |= self.voice_page.media_tab(ui, &mut self.voice_store, &self.voice_settings, self.voice_model_ready, &mut |ui| songs.media_row(ui, media.clone(), &make_job));
             }
+            PanelTab::Songs => self.dock_page(ui, t, body, |app, ui| app.songs.songs_tab(ui)),
             PanelTab::People => self.dock_page(ui, t, body, |app, ui| {
                 if !app.voice_model_ready {
                     app.voiceprint_download_block(ui);
@@ -710,6 +760,35 @@ impl SalinApp {
         }
     }
 
+    /// [Claude] 1.0.6: what Get lyrics needs for a file's sound, or why it
+    /// cannot run yet.
+    fn lyrics_job_maker(&self) -> impl Fn(Arc<Vec<f32>>) -> Result<lyrics::Job, String> + use<> {
+        let large = model::WhisperModel::LargeV3;
+        let chosen = if large.is_ready(&self.model_dir) {
+            Some(large)
+        } else if self.model_ready {
+            Some(self.whisper_model)
+        } else {
+            None
+        };
+        let model_dir = self.model_dir.clone();
+        let library = self.songs.library.clone();
+        let (mode, manual) = (self.mode, self.manual_language.clone());
+        move |samples| {
+            let chosen = chosen.ok_or_else(|| "Install the speech model first (Settings → Engine).".to_owned())?;
+            Ok(lyrics::Job {
+                samples,
+                library: library.clone(),
+                model_path: chosen.path(&model_dir),
+                model_name: chosen.name(),
+                vad_path: model_dir.join(model::VAD.file),
+                isolation: crate::speakers::SpeakerFinder::isolation_paths(&model_dir),
+                mode,
+                manual_language: manual.clone(),
+            })
+        }
+    }
+
     fn model_download_block(&mut self, ui: &mut egui::Ui) {
         controls::section_title(ui, "Speech model");
         let missing: Vec<String> = self.whisper_model.missing(&self.model_dir).iter().map(|m| format!("{} ({})", m.name, m.size_label)).collect();
@@ -736,7 +815,7 @@ impl SalinApp {
         if !self.model_ready {
             self.model_download_block(ui);
         }
-        controls::flow_sections(ui, "salin_translate", 3, SECTION_WIDTH, |ui, i| match i {
+        controls::flow_sections(ui, "salin_translate", 4, SECTION_WIDTH, |ui, i| match i {
             0 => {
                 controls::section_title(ui, "Translate");
                 let modes = vec![
@@ -766,6 +845,27 @@ impl SalinApp {
                 if self.mode != TranslationMode::Manual {
                     ui.label(RichText::new(DETECTION_LABEL).size(10.0).color(theme::muted()));
                 }
+            }
+            2 => {
+                // [Claude] 1.0.6: song lyrics.
+                controls::section_title(ui, "Music");
+                let choices = vec![
+                    (MusicSwitch::Off, "Off".to_owned()),
+                    (MusicSwitch::On, "On".to_owned()),
+                    (MusicSwitch::Auto, "Auto".to_owned()),
+                ];
+                if controls::dropdown_row(ui, "salin_music", "Song lyrics", "On: write out the lyrics of songs. Auto: switch on by itself while a song plays. Off: speech only (music is ignored).", &mut self.music_switch, &choices) {
+                    self.music_flag.store(music::switch_value(self.music_switch), Ordering::Relaxed);
+                }
+                let large = model::WhisperModel::LargeV3;
+                let writer = if large.is_ready(&self.model_dir) { large.name() } else { self.whisper_model.name() };
+                let isolation = self.voice_page.finder.isolation_ready();
+                let mut notes = vec![format!("Lyrics are written by {writer}{}.", if large.is_ready(&self.model_dir) || self.whisper_model == large { "" } else { " (install Whisper Large-v3 in Settings for better lyrics)" })];
+                if !isolation {
+                    notes.push("Install voice isolation (Speakers tab) so the singing is taken out of the music first; without it Auto only switches on for songs already in the Songs tab.".to_owned());
+                }
+                notes.push("Every song is saved in the Songs tab (a small fingerprint and the lines, no sound), recognised the next time it plays and shown in time with it.".to_owned());
+                ui.label(RichText::new(notes.join(" ")).size(10.0).color(theme::muted()));
             }
             _ => {
                 controls::section_title(ui, "Speaker names (VoiceID)");
@@ -1003,6 +1103,7 @@ impl SalinApp {
             window_size: self.window_size,
             window_maximized: self.window_maximized,
             dock: self.dock.clone(),
+            music: self.music_switch,
         }
     }
 
@@ -1096,6 +1197,10 @@ impl eframe::App for SalinApp {
         let keys = voiceid_page::Keys { media: self.dock.is_shown(PanelTab::Media), people: self.dock.is_shown(PanelTab::People) };
         if self.voice_page.tick(ctx, &mut self.voice_store, &mut self.voice_settings, keys) {
             self.save_voice_store();
+        }
+        self.songs.tick(self.voice_page.media_file());
+        if self.songs.busy() {
+            ctx.request_repaint_after(Duration::from_millis(100));
         }
         self.show_main(ctx);
         if std::mem::take(&mut self.voice_page.show_speakers) {
