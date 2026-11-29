@@ -1,8 +1,9 @@
 //! The subtitle overlay: a borderless, always-on-top window outside Salin's main
 //! window. On Windows it is a layered window drawn with GDI+ into a 32-bit
 //! bitmap, so text and background each have their own transparency and any
-//! installed font can be used. Unlocked, it is moved by dragging anywhere and
-//! resized from its edges; locked, every click passes through to what is under it.
+//! installed font can be used. Unlocked, it is moved by the bar along its top and
+//! resized by the grip in its bottom-right corner; everywhere else clicks pass
+//! through. Locked, every click passes through to what is under it.
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -32,7 +33,7 @@ pub enum TextAlign {
 #[serde(default)]
 pub struct OverlaySettings {
     pub enabled: bool,
-    /// Locked: clicks pass through. Unlocked: drag to move, edges to resize.
+    /// Locked: clicks pass through. Unlocked: the top bar moves it, the corner grip resizes it.
     pub locked: bool,
     pub show_live_line: bool,
     pub max_lines: u32,
@@ -182,6 +183,9 @@ mod native {
     const TIMER_ID: usize = 1;
     const MIN_WIDTH: i32 = 240;
     const MIN_HEIGHT: i32 = 60;
+    /// [Claude] 1.0.7: the move bar's height and the resize grip's size at 96 DPI.
+    const BAR_HEIGHT: f32 = 22.0;
+    const GRIP_SIZE: f32 = 18.0;
 
     #[derive(Clone, Copy)]
     struct Drag {
@@ -197,6 +201,9 @@ mod native {
         static HWND_CELL: Cell<HWND> = const { Cell::new(std::ptr::null_mut()) };
         static SHARED: RefCell<Option<SharedOverlay>> = const { RefCell::new(None) };
         static DRAG: Cell<Option<Drag>> = const { Cell::new(None) };
+        /// True while Windows moves the window by its bar (between
+        /// WM_ENTERSIZEMOVE and WM_EXITSIZEMOVE).
+        static MOVING: Cell<bool> = const { Cell::new(false) };
         static LAST_SIGNATURE: Cell<u64> = const { Cell::new(0) };
         static LAST_TOPMOST: Cell<Option<Instant>> = const { Cell::new(None) };
     }
@@ -352,20 +359,41 @@ mod native {
         point
     }
 
-    fn edge_band(hwnd: HWND) -> i32 {
-        (8.0 * unsafe { GetDpiForWindow(hwnd) } as f32 / 96.0) as i32
+    fn window_scale(hwnd: HWND) -> f32 {
+        (unsafe { GetDpiForWindow(hwnd) }) as f32 / 96.0
     }
 
-    /// Which edges a screen point is on (left, top, right, bottom).
-    fn edges_at(hwnd: HWND, point: POINT) -> (bool, bool, bool, bool) {
+    /// The move bar's height and the resize grip's size in pixels at this scale.
+    /// draw() and handle_at() both use it, so what is drawn is what is hit.
+    fn handle_sizes(scale: f32) -> (f32, f32) {
+        (BAR_HEIGHT * scale, GRIP_SIZE * scale)
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Handle {
+        Move,
+        Resize,
+    }
+
+    /// Which handle a screen point is on, if any.
+    fn handle_at(hwnd: HWND, point: POINT) -> Option<Handle> {
         let rect = window_rect(hwnd);
-        let band = edge_band(hwnd);
-        (
-            point.x < rect.left + band,
-            point.y < rect.top + band,
-            point.x >= rect.right - band,
-            point.y >= rect.bottom - band,
-        )
+        let (bar, grip) = handle_sizes(window_scale(hwnd));
+        let (x, y) = ((point.x - rect.left) as f32, (point.y - rect.top) as f32);
+        let (w, h) = ((rect.right - rect.left) as f32, (rect.bottom - rect.top) as f32);
+        if x < 0.0 || y < 0.0 || x >= w || y >= h {
+            None
+        } else if x >= w - grip && y >= h - grip {
+            Some(Handle::Resize)
+        } else if y < bar {
+            Some(Handle::Move)
+        } else {
+            None
+        }
+    }
+
+    fn dragging() -> bool {
+        DRAG.with(|d| d.get()).is_some() || MOVING.with(|m| m.get())
     }
 
     fn is_locked() -> bool {
@@ -384,28 +412,36 @@ mod native {
                     return HT_TRANSPARENT;
                 }
                 let point = POINT { x: (lparam & 0xFFFF) as i16 as i32, y: ((lparam >> 16) & 0xFFFF) as i16 as i32 };
-                let (l, t, r, b) = edges_at(hwnd, point);
-                if l || t || r || b { HTCLIENT as LRESULT } else { HTCAPTION as LRESULT }
+                match handle_at(hwnd, point) {
+                    Some(Handle::Move) => HTCAPTION as LRESULT,
+                    Some(Handle::Resize) => HTCLIENT as LRESULT,
+                    None => HT_TRANSPARENT,
+                }
             }
             WM_SETCURSOR => {
-                let (l, t, r, b) = edges_at(hwnd, cursor());
-                let shape = match (l || r, t || b) {
-                    _ if (l && t) || (r && b) => IDC_SIZENWSE,
-                    _ if (r && t) || (l && b) => IDC_SIZENESW,
-                    (true, false) => IDC_SIZEWE,
-                    (false, true) => IDC_SIZENS,
-                    _ => IDC_SIZEALL,
-                };
+                let shape = if handle_at(hwnd, cursor()) == Some(Handle::Resize) { IDC_SIZENWSE } else { IDC_SIZEALL };
                 unsafe { SetCursor(LoadCursorW(std::ptr::null_mut(), shape)) };
                 1
             }
             WM_LBUTTONDOWN => {
                 let point = cursor();
-                let (left, top, right, bottom) = edges_at(hwnd, point);
-                if left || top || right || bottom {
-                    DRAG.with(|d| d.set(Some(Drag { cursor: point, rect: window_rect(hwnd), left, top, right, bottom })));
+                if handle_at(hwnd, point) == Some(Handle::Resize) {
+                    DRAG.with(|d| d.set(Some(Drag { cursor: point, rect: window_rect(hwnd), left: false, top: false, right: true, bottom: true })));
                     unsafe { SetCapture(hwnd) };
                 }
+                0
+            }
+            WM_CAPTURECHANGED => {
+                // Alt-Tab or another window took the mouse: end the grip drag.
+                DRAG.with(|d| d.set(None));
+                0
+            }
+            WM_ENTERSIZEMOVE => {
+                MOVING.with(|m| m.set(true));
+                0
+            }
+            WM_EXITSIZEMOVE => {
+                MOVING.with(|m| m.set(false));
                 0
             }
             WM_MOUSEMOVE => {
@@ -494,8 +530,17 @@ mod native {
             return;
         }
 
+        if settings.locked && DRAG.with(|d| d.take()).is_some() {
+            unsafe { ReleaseCapture() };
+        }
+        // [Claude] 1.0.7: unlocked, only the move bar and the resize grip catch
+        // the mouse. HTTRANSPARENT passes clicks only to windows of this thread,
+        // so the window is made click-through (WS_EX_TRANSPARENT) except while
+        // the cursor is on a handle or a move or resize is under way.
+        let point = cursor();
+        let hovered = !settings.locked && (dragging() || handle_at(hwnd, point).is_some());
         let style = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
-        let wanted = if settings.locked { style | WS_EX_TRANSPARENT as isize } else { style & !(WS_EX_TRANSPARENT as isize) };
+        let wanted = if hovered { style & !(WS_EX_TRANSPARENT as isize) } else { style | WS_EX_TRANSPARENT as isize };
         if wanted != style {
             unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted) };
         }
@@ -507,8 +552,6 @@ mod native {
             LAST_TOPMOST.with(|cell| cell.set(Some(Instant::now())));
         }
 
-        let point = cursor();
-        let hovered = !settings.locked && point.x >= rect.left && point.x < rect.right && point.y >= rect.top && point.y < rect.bottom;
         let dpi = unsafe { GetDpiForWindow(hwnd) };
         let mut hasher = DefaultHasher::new();
         format!("{settings:?}").hash(&mut hasher);
@@ -696,18 +739,40 @@ mod native {
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn draw(graphics: *mut GpGraphics, w: f32, h: f32, scale: f32, s: &OverlaySettings, finals: &[super::ShownLine], partial: Option<&str>, _hovered: bool) {
+    unsafe fn draw(graphics: *mut GpGraphics, w: f32, h: f32, scale: f32, s: &OverlaySettings, finals: &[super::ShownLine], partial: Option<&str>, hovered: bool) {
+        unsafe { draw_lines(graphics, w, h, scale, s, finals, partial) };
+        if !s.locked {
+            unsafe { draw_handles(graphics, w, h, scale, hovered) };
+        }
+    }
+
+    /// [Claude] 1.0.7: the move bar along the top and the resize grip in the
+    /// bottom-right corner, drawn over the subtitles so they stay visible.
+    unsafe fn draw_handles(graphics: *mut GpGraphics, w: f32, h: f32, scale: f32, hovered: bool) {
+        let (bar, grip) = handle_sizes(scale);
+        let alpha = if hovered { 0.85 } else { 0.6 };
+        let dark = argb([24, 26, 32], alpha);
+        let light = argb([200, 204, 214], alpha);
+        unsafe {
+            fill_rect(graphics, RectF { X: 0.0, Y: 0.0, Width: w, Height: bar }, dark);
+            // Three dots in the middle of the bar mark it as a handle.
+            let dot = (3.0 * scale).max(2.0);
+            for i in -1..=1 {
+                let x = w / 2.0 + i as f32 * 3.0 * dot - dot / 2.0;
+                fill_rect(graphics, RectF { X: x, Y: (bar - dot) / 2.0, Width: dot, Height: dot }, light);
+            }
+            fill_rect(graphics, RectF { X: w - grip, Y: h - grip, Width: grip, Height: grip }, dark);
+            let inner = grip * 0.35;
+            fill_rect(graphics, RectF { X: w - inner - 2.0 * scale, Y: h - inner - 2.0 * scale, Width: inner, Height: inner }, light);
+        }
+    }
+
+    unsafe fn draw_lines(graphics: *mut GpGraphics, w: f32, h: f32, scale: f32, s: &OverlaySettings, finals: &[super::ShownLine], partial: Option<&str>) {
         let mut texts: Vec<(String, [u8; 3])> = finals.iter().map(|(t, color)| (t.clone(), color.unwrap_or(s.text_color))).collect();
         if let Some(partial) = partial {
             texts.push((partial.to_owned(), s.live_color));
         }
 
-        if !s.locked {
-            // Almost invisible, but it makes the whole overlay draggable.
-            // [Claude] 1.0.2: no dashed outline and no hint text any more;
-            // only the subtitles themselves are drawn.
-            unsafe { fill_rect(graphics, RectF { X: 0.0, Y: 0.0, Width: w, Height: h }, 0x0100_0000) };
-        }
         if texts.is_empty() {
             return;
         }
@@ -742,7 +807,9 @@ mod native {
         let full_em = (s.text_size * scale).max(6.0);
         let mut lines = unsafe { layout_lines(&texts, family, style, format, full_em, spacing_ratio, w, h, scale, s.line_spacing) };
         let needed: f32 = lines.iter().map(|l| l.rect.Height).sum::<f32>() + s.line_spacing * scale * lines.len().saturating_sub(1) as f32;
-        let room = h - 2.0 * 10.0 * scale;
+        // Unlocked, the lines stay clear of the move bar.
+        let bar = if s.locked { 0.0 } else { handle_sizes(scale).0 };
+        let room = h - 2.0 * 10.0 * scale - bar;
         if needed > room && needed > 0.0 {
             let shrunk = (full_em * room / needed * 0.97).max(8.0);
             for line in lines.drain(..) {

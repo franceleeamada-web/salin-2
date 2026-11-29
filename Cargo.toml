@@ -1,6 +1,6 @@
 [package]
 name = "salin"
-version = "1.0.5"
+version = "1.0.7"
 edition = "2024"
 description = "Local multilingual system-audio translation to English, with VoiceID speaker names"
 license = "MIT"

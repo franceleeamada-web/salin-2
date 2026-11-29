@@ -42,7 +42,7 @@ The **Translate** tab sets what language Salin listens for.
 The overlay is the subtitle window that floats over everything, outside Salin's own window.
 
 - **Show overlay** turns it on or off. While it is on, subtitles are shown only there.
-- **Lock**: clicks go through the overlay to the video underneath. Unlock it to move or resize it: drag anywhere on it to move it, drag its edges to resize. Only the subtitles are drawn, with no outline or hint text, so an empty overlay can't be seen. Start Translate (or leave a line showing) to find it.
+- **Lock**: clicks go through the overlay to the video underneath. Unlock it to move or resize it: drag the dark bar along its top to move it, drag the grip in its bottom-right corner to resize it. Everywhere else, clicks still go through to what is underneath, so the overlay is never in the way. The bar and grip show only while it is unlocked.
 - **Live line** shows the sentence still being spoken, in its own colour. It only appears when the PC is fast enough.
 - **Text**: font (any installed Windows font), size, bold, italic, alignment, colour and opacity.
 - **Background**: a box behind each line, one box behind all lines, or none, with its colour and opacity.

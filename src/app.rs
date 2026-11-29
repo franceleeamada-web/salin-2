@@ -908,7 +908,7 @@ impl SalinApp {
                 ui.add_enabled_ui(s.enabled, |ui| {
                     ui.checkbox(&mut s.locked, "Lock position (clicks pass through)");
                     ui.checkbox(&mut s.show_live_line, "Show the line being spoken");
-                    ui.label(RichText::new("Unlocked: drag the overlay to move it, drag its edges to resize. A small overlay shrinks the text.").size(10.0).color(theme::muted()));
+                    ui.label(RichText::new("Unlocked: drag the bar along its top to move it, the corner grip to resize it; the rest lets clicks through. A small overlay shrinks the text.").size(10.0).color(theme::muted()));
                     controls::slider_percent(ui, &mut s.opacity, "Opacity", "Fades the whole overlay.", d.opacity);
                     if s.opacity < 0.05 {
                         s.opacity = 0.05;

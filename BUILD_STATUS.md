@@ -1,3 +1,13 @@
+# Salin 1.0.7 — overlay handle
+
+## What changed in 1.0.7
+
+- **Overlay handle back** (`src/overlay.rs`, Franz: the unlocked overlay was in the way all the time). Unlocked, the overlay no longer catches the mouse everywhere (the full-window alpha-1 fill is gone). Only a 22 px move bar along the top and an 18 px resize grip in the bottom-right corner (both × display scale, from `GetDpiForWindow`) catch it; the rest passes clicks through. Resizing from the four edges is gone; the grip resizes width and height.
+- How: `tick()` (50 ms timer) sets `WS_EX_TRANSPARENT` unless the cursor is on a handle or a move/resize is under way (`MOVING` between WM_ENTERSIZEMOVE/WM_EXITSIZEMOVE, or the grip drag). HTTRANSPARENT alone only passes clicks to windows of the same thread. WM_CAPTURECHANGED ends a grip drag; locking during a drag ends it. Unlocked, the text shrinks to stay clear of the bar.
+- Known limits: the hover check runs every 50 ms, so a click in the first 50 ms after the cursor reaches a handle can go through to the window underneath, and a click in the first 50 ms after it leaves a handle can be caught by the overlay instead of the video. The minimum size (240 × 60 px) does not grow with display scale, so at 200 % the bar and grip fill a minimum-height overlay.
+- Branch: 1.0.7 is 1.0.6's commits plus this change. The uncommitted 1.0.6 work in progress (see below) was set aside with git stash while building and put back on 1.0.6 afterwards; it is not on 1.0.7. Merging 1.0.7 and 1.0.6 later will conflict in README.md, GUIDE.md, src/app.rs and this file.
+- Not changed (seen while working): `initial_rect` uses `GetDpiForSystem`, so the default size is off on a second monitor with a different scale.
+
 # Salin 1.0.6 — work in progress (handed off 2026-11-29)
 
 Not finished. Franz asked to save the work here and continue in a new thread that uses the subagents (audit, advisor).
