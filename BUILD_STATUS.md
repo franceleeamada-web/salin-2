@@ -1,3 +1,15 @@
+# Salin 1.0.9 — tray icon
+
+## What changed in 1.0.9
+
+- **Tray icon** (new `src/tray.rs`, Franz: on/off for live translate in the tray, minimize to the tray, right-click closes everything). Built on Windows' own tray support (Shell_NotifyIconW, windows-sys feature `Win32_UI_Shell`); no new library. `raw-window-handle` 0.6 (already in Cargo.lock through eframe) is now a direct dependency, used to read the main window's HWND.
+- **Left-click** opens a GDI-drawn panel beside the icon, on the taskbar's side, inside the work area of the icon's monitor and at its DPI: a **Live translate** switch (Off → Start, Starting/On → Stop, Stopping does nothing; disabled without a model), the status line, and **Show full app**. It closes when it loses the focus or on Esc; a click on the icon right after it closed leaves it closed. **Right-click** shows one item, **Close**: it stops translation and sends `ViewportCommand::Close`, so `on_exit` saves settings and removes the icon, as the window's × does. The icon is gold while live/starting and grey while off; the tooltip says which.
+- **Minimize to the tray** (Settings → Tray, `Settings.minimize_to_tray`, on when missing). "In the tray" means minimized with `WS_EX_TOOLWINDOW` (no taskbar button, not in Alt+Tab), not hidden: a hidden eframe window stops calling update(), and subtitles reach the overlay through update(). Checked first with an off-screen eframe 0.29.1 probe: about 24 updates per 2 s normal, minimized and minimized as a tool window; 0 when hidden.
+- Threads: "salin-tray" (icon, panel, menu) never waits for the main window; "salin-window" polls `IsIconic` every 150 ms, swaps the style (hide, change, show minimized) and brings the window back for Show full app (hide, remove the style, SW_RESTORE, SetForegroundWindow while Salin's panel is in front). The app writes the live state into `TrayState` every frame and takes the switch and Close requests. If the icon can't be added, minimizing keeps the taskbar button and the window shows a warning.
+- GUIDE (new section "Tray icon", in `guide_has_the_main_sections`), README 1.0.9 notes.
+- Verification (laptop, 2026-11-29, CPU build): `Build-Salin.ps1` builds 1.0.9. `cargo test --release`: 85 passed, 0 failed, 11 ignored (new: panel parts fit and don't overlap at 100–200 %, icon picture, switch rules, panel placement for a taskbar at the bottom, left, top and hidden; settings: an old file gets minimize_to_tray on). Launched salin.exe on a separate hidden desktop (not on Franz's screen): main window, overlay, tray window and panel created; minimizing kept the taskbar button there (that desktop has no taskbar to put an icon in, so this is the fallback); WM_CLOSE while minimized exited cleanly (exit code 0). settings.json was put back afterwards.
+- Not tested here (needs Franz's real screen): clicking the icon, the panel, the switch, Show full app, Close in the menu, and the window leaving and coming back to the taskbar. First check on the desktop.
+
 # Salin 1.0.8 — captions keep their size
 
 ## What changed in 1.0.8

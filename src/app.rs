@@ -12,6 +12,7 @@ use crate::songs_page::SongsPage;
 use crate::overlay::{self, BackgroundStyle, OverlaySettings, OverlayState, SharedOverlay, TextAlign};
 use crate::settings::{self, Settings};
 use crate::theme;
+use crate::tray::{Live, Tray};
 use crate::transcript;
 use crate::voiceid::{self, MatchSettings, Matcher, Store};
 use crate::voiceid_page::{self, VoiceIdPage};
@@ -103,6 +104,10 @@ pub struct SalinApp {
     music_flag: Arc<AtomicU8>,
     /// [Claude] 1.0.6: the song library and the Songs tab.
     songs: SongsPage,
+    /// [Claude] 1.0.9: the tray icon and its panel, and whether minimizing
+    /// sends Salin to the tray (saved).
+    tray: Tray,
+    minimize_to_tray: bool,
 }
 
 impl SalinApp {
@@ -150,6 +155,7 @@ impl SalinApp {
             });
         }
         let music_switch = saved.music;
+        let minimize_to_tray = saved.minimize_to_tray;
         let (events_tx, events_rx) = mpsc::channel();
         let mut languages = Vec::new();
         for id in 0..=whisper_rs::get_lang_max_id() {
@@ -228,6 +234,8 @@ impl SalinApp {
             music_flag: Arc::new(AtomicU8::new(music::switch_value(music_switch))),
             music_switch,
             songs,
+            tray: Tray::default(),
+            minimize_to_tray,
         }
     }
 
@@ -590,6 +598,51 @@ impl SalinApp {
                     self.window_size = Some([rect.width().round(), rect.height().round()]);
                 }
             }
+        }
+    }
+
+    /// [Claude] 1.0.9: starts the tray on the first frame, tells it the live
+    /// state and handles what was asked from it (the switch, Close).
+    fn tray_frame(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        if !self.tray.started() {
+            self.tray.start(ctx.clone(), main_window(frame));
+        }
+        let live = if self.starting {
+            Live::Starting
+        } else if self.running && self.stop_flag.as_ref().is_some_and(|stop| stop.load(Ordering::Relaxed)) {
+            Live::Stopping
+        } else if self.running {
+            Live::On
+        } else {
+            Live::Off
+        };
+        let can_start = self.model_ready && !self.downloading;
+        let (toggle, close, problem) = match self.tray.shared.lock() {
+            Ok(mut state) => {
+                state.minimize_to_tray = self.minimize_to_tray;
+                state.live = live;
+                state.can_start = can_start;
+                if state.status != self.status {
+                    state.status = self.status.clone();
+                }
+                (std::mem::take(&mut state.toggle_requested), std::mem::take(&mut state.close_requested), state.problem.take())
+            }
+            Err(_) => (false, false, None),
+        };
+        if let Some(problem) = problem {
+            self.warning = Some(problem);
+        }
+        if toggle {
+            match live {
+                Live::Off if can_start => self.start_session(),
+                Live::Starting | Live::On => self.stop_session(),
+                _ => {}
+            }
+        }
+        if close {
+            // Close from the tray icon: quit completely, as the window's X does.
+            self.stop_session();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
     }
 
@@ -984,6 +1037,7 @@ impl SalinApp {
         if !self.model_ready {
             kinds.push(2);
         }
+        kinds.push(4);
         kinds.push(3);
         controls::flow_sections(ui, "salin_settings", kinds.len(), SECTION_WIDTH, |ui, i| match kinds[i] {
             0 => {
@@ -1020,6 +1074,13 @@ impl SalinApp {
                 row(ui, "VoiceIDs", &format!("{cards} card{}, {} collection{}", if cards == 1 { "" } else { "s" }, self.voice_store.collections.len(), if self.voice_store.collections.len() == 1 { "" } else { "s" }));
             }
             2 => self.model_download_block(ui),
+            4 => {
+                // [Claude] 1.0.9: the tray icon.
+                controls::section_title(ui, "Tray");
+                ui.checkbox(&mut self.minimize_to_tray, "Minimize to the tray")
+                    .on_hover_text("Minimizing takes Salin off the taskbar; it keeps translating.");
+                ui.label(RichText::new("Click Salin's icon by the clock for Live translate on/off and Show full app. Right-click it to close Salin completely.").size(10.0).color(theme::muted()));
+            }
             _ => {
                 controls::section_title(ui, "Layout");
                 ui.label(RichText::new("Drag a tab to the other half, or right-click it to move it. Double-click a tab to let its half fill the window. Closed tabs wait in the + menu.").size(10.0).color(theme::muted()));
@@ -1104,6 +1165,7 @@ impl SalinApp {
             window_maximized: self.window_maximized,
             dock: self.dock.clone(),
             music: self.music_switch,
+            minimize_to_tray: self.minimize_to_tray,
         }
     }
 
@@ -1182,15 +1244,17 @@ impl SalinApp {
 impl eframe::App for SalinApp {
     fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
         self.save_settings_when_changed(true);
+        self.tray.shutdown();
         if let Some(gl) = gl {
             self.voice_page.player.shutdown_with_gl(gl);
         }
         self.voice_page.cleanup();
     }
 
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll_events();
         self.join_finished_workers();
+        self.tray_frame(ctx, frame);
         self.show_top_bar(ctx);
         self.show_bottom_bar(ctx);
         // [Claude] 1.0.3: the VoiceID work and keys run whichever tabs show.
@@ -1230,6 +1294,15 @@ impl Drop for SalinApp {
             stop.store(true, Ordering::Relaxed);
         }
         self.pending_audio_tx = None;
+    }
+}
+
+/// [Claude] 1.0.9: the HWND of Salin's window (0 when it can't be read).
+fn main_window(frame: &eframe::Frame) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match frame.window_handle().map(|handle| handle.as_raw()) {
+        Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get(),
+        _ => 0,
     }
 }
 

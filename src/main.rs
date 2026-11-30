@@ -21,6 +21,7 @@ mod songs_page;
 mod speakers;
 mod theme;
 mod transcript;
+mod tray;
 mod vad;
 mod video_player;
 mod voiceid;

@@ -1,6 +1,6 @@
 [package]
 name = "salin"
-version = "1.0.8"
+version = "1.0.9"
 edition = "2024"
 description = "Local multilingual system-audio translation to English, with VoiceID speaker names"
 license = "MIT"
@@ -25,10 +25,12 @@ ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "
 rustfft = "6.2"
 whisper-rs = "0.16.0"
 lofty = "0.25.5"
+# [Claude] 1.0.9: reads the main window's handle for the tray (already used by eframe).
+raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
 wasapi = "0.27.0"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Graphics_GdiPlus", "Win32_System_LibraryLoader", "Win32_UI_HiDpi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 opt-level = 3

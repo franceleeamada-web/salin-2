@@ -27,6 +27,20 @@ Salin's window has three panels: one **half** that fills one side, and two **qua
 - A layout saved by Salin 1.0.3 (two halves) opens with its left half as the half and its right half's tabs in the quarters.
 - Salin never changes the window's size or shape by itself. It opens at the size you left it (maximized if it was), with the tabs and the half's side where you left them. **Settings → Reset layout** puts them back.
 
+## Tray icon
+
+Salin has an icon in the system tray, by the clock (it may be under the **^** arrow at first; drag it onto the taskbar to keep it in view).
+
+- **Minimize** Salin and it leaves the taskbar: only the tray icon is left. It keeps translating, and the overlay keeps showing subtitles.
+- **Click the icon** for a small panel:
+  - **Live translate** switch: turns live translation on or off, the same as **Start** / **Stop** in the window. It shows **Starting…** and **Stopping…** while it switches, and the line under it says what Salin is doing. Without a speech model installed it can't be turned on; open Salin to download one.
+  - **Show full app** brings Salin's window back (maximized again if it was).
+  - Click anywhere else, or press **Esc**, to close the panel. **Space** or **Enter** flips the switch.
+- **Right-click the icon** for **Close**: it quits Salin completely, the window, the overlay, the panel and the icon, the same as the window's **×**. Settings are saved first.
+- The icon is gold while live translation is on and grey while it is off; hovering over it says which.
+- **Settings → Tray → Minimize to the tray**: turn it off to keep Salin on the taskbar when minimized. The icon and its panel stay either way.
+- If Windows doesn't let Salin add its icon, minimizing keeps Salin on the taskbar, and the window says so.
+
 ## Translate
 
 The **Translate** tab sets what language Salin listens for.
@@ -272,9 +286,9 @@ On an NVIDIA graphics card, finished lines are worked out with beam search (Whis
 
 ## Settings
 
-The **Settings** tab has **Reset layout** (tabs back where they started) and shows the audio source (the PC's whole sound output), the speech model, whether it runs on the graphics card (CUDA) or the processor (CPU), and the model download when it is missing.
+The **Settings** tab has **Reset layout** (tabs back where they started), **Minimize to the tray** (see **Tray icon**) and shows the audio source (the PC's whole sound output), the speech model, whether it runs on the graphics card (CUDA) or the processor (CPU), and the model download when it is missing.
 
-Salin remembers the window's size (and whether it was maximized), where the tabs are, which side the half is on and the dividers, the translation mode, the manual language, every overlay option, the overlay's position and size, and the VoiceID matching settings. A damaged settings file is copied to `settings.damaged.json` and the defaults are used; Salin says so in the window. The same goes for `voiceid.json`.
+Salin remembers the window's size (and whether it was maximized), where the tabs are, which side the half is on and the dividers, the translation mode, the manual language, every overlay option, the overlay's position and size, the VoiceID matching settings, and whether minimizing goes to the tray. A damaged settings file is copied to `settings.damaged.json` and the defaults are used; Salin says so in the window. The same goes for `voiceid.json`.
 
 ## Speed
 

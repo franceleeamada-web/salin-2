@@ -186,7 +186,7 @@ mod tests {
     #[test]
     fn guide_has_the_main_sections() {
         let list = sections();
-        for wanted in ["Getting started", "Translate", "Overlay", "Speech model", "VoiceID", "Settings", "Troubleshooting"] {
+        for wanted in ["Getting started", "Tray icon", "Translate", "Overlay", "Speech model", "VoiceID", "Settings", "Troubleshooting"] {
             assert!(list.iter().any(|s| s == wanted), "missing section {wanted}");
         }
     }

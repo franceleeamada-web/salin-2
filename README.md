@@ -1,8 +1,15 @@
-# Salin 1.0.5
+# Salin 1.0.9
 
 A standalone Windows desktop app that listens to PC playback audio (YouTube, videos, anything your PC plays) and shows live English subtitles over your screen, translated locally. With VoiceID, each line can start with the name of the person speaking.
 
 **Full user guide:** [GUIDE.md](GUIDE.md), also built into the app (Guide tab). It covers every feature and grows with each new one.
+
+## 1.0.9: tray icon
+
+- **Minimize to the tray**: minimizing Salin takes it off the taskbar; it keeps translating, and the overlay keeps showing subtitles. **Settings → Tray** turns this off.
+- **Click the tray icon** for a small panel with a **Live translate** on/off switch (the same as Start/Stop) and **Show full app**.
+- **Right-click the tray icon** for **Close**, which quits Salin completely: window, overlay, panel and icon.
+- The icon is gold while live translation is on and grey while it is off.
 
 ## 1.0.5: better translation, fewer made-up lines
 

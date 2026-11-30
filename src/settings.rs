@@ -37,6 +37,9 @@ pub struct Settings {
     pub dock: crate::dock::DockState,
     /// [Claude] 1.0.6: Music mode (Off when missing, as before).
     pub music: MusicSwitch,
+    /// [Claude] 1.0.9: minimizing takes Salin off the taskbar into the
+    /// tray (on when missing).
+    pub minimize_to_tray: bool,
 }
 
 impl Default for Settings {
@@ -54,6 +57,7 @@ impl Default for Settings {
             window_maximized: false,
             dock: crate::dock::DockState::default(),
             music: MusicSwitch::Off,
+            minimize_to_tray: true,
         }
     }
 }
@@ -121,6 +125,7 @@ mod tests {
         settings.overlay.locked = true;
         settings.overlay_position = Some([120.0, 840.0]);
         settings.overlay_size = Some([900.0, 150.0]);
+        settings.minimize_to_tray = false;
         save(&path, &settings).unwrap();
         match load(&path) {
             Loaded::Ok(loaded) => assert_eq!(loaded, settings),
@@ -140,6 +145,8 @@ mod tests {
                 assert_eq!(loaded.overlay.text_size, 40.0);
                 assert_eq!(loaded.overlay.max_lines, OverlaySettings::default().max_lines);
                 assert_eq!(loaded.mode, TranslationMode::AutoNonEnglish);
+                // [Claude] 1.0.9: older files: minimizing goes to the tray.
+                assert!(loaded.minimize_to_tray);
             }
             _ => panic!("partial settings did not load"),
         }
