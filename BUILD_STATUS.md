@@ -6,7 +6,7 @@
 - **The overlay grows instead**, and shrinks back when the room is no longer needed. `BASE` is the size and place the user gave it (this is what is saved); `LAST_SET` is the rectangle the overlay last gave its window, so `follow_user` can tell a move by the bar (the user's rectangle moves with it) from a resize by the grip or a DPI change (that becomes the user's rectangle). `needed_height` lays the lines out against a bottom edge at 0; `grown_rect` grows downwards when the user's rectangle is centred in the top third of its monitor's work area, upwards in the bottom third and both ways in the middle, clamped to the work area. While a move or resize is under way the window keeps its size. Place, size and picture are set together by `UpdateLayeredWindow` (`pptDst` + `psize`).
 - When even the whole work-area height is not enough, the oldest lines reaching past the top are left out; the newest line always stays.
 - Overlay tab hint, Size tooltip, GUIDE and README updated.
-- Verification: **not built on the laptop** — `Build-Salin.ps1` stops because libclang.dll (Visual Studio "C++ Clang tools for Windows") is not installed here. First build and test is on the desktop.
+- Verification (laptop, 2026-11-29, CPU build): `Build-Salin.ps1` builds 1.0.8 (LIBCLANG_PATH pointed at a libclang.dll already under E:\dev\toolchains, as Visual Studio's Clang tools are not installed). `cargo test --release`: 81 passed, 0 failed, 11 ignored. `overlay_preview` at 900×300 and 900×90: the same text size in both. Not tested here: the live window growing and shrinking on screen (no test windows on Franz's screen); first check on the desktop.
 
 # Salin 1.0.7 — overlay handle
 
