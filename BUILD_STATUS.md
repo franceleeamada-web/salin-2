@@ -1,3 +1,13 @@
+# Salin 1.0.8 — captions keep their size
+
+## What changed in 1.0.8
+
+- **Caption text never shrinks** (`src/overlay.rs`, Franz: text was much smaller with many lines and much bigger with few). The shrink-to-fit in `draw_lines` is gone; lines are always laid out at the chosen size.
+- **The overlay grows instead**, and shrinks back when the room is no longer needed. `BASE` is the size and place the user gave it (this is what is saved); `LAST_SET` is the rectangle the overlay last gave its window, so `follow_user` can tell a move by the bar (the user's rectangle moves with it) from a resize by the grip or a DPI change (that becomes the user's rectangle). `needed_height` lays the lines out against a bottom edge at 0; `grown_rect` grows downwards when the user's rectangle is centred in the top third of its monitor's work area, upwards in the bottom third and both ways in the middle, clamped to the work area. While a move or resize is under way the window keeps its size. Place, size and picture are set together by `UpdateLayeredWindow` (`pptDst` + `psize`).
+- When even the whole work-area height is not enough, the oldest lines reaching past the top are left out; the newest line always stays.
+- Overlay tab hint, Size tooltip, GUIDE and README updated.
+- Verification: **not built on the laptop** — `Build-Salin.ps1` stops because libclang.dll (Visual Studio "C++ Clang tools for Windows") is not installed here. First build and test is on the desktop.
+
 # Salin 1.0.7 — overlay handle
 
 ## What changed in 1.0.7

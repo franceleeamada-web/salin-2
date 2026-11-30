@@ -4,6 +4,11 @@
 //! installed font can be used. Unlocked, it is moved by the bar along its top and
 //! resized by the grip in its bottom-right corner; everywhere else clicks pass
 //! through. Locked, every click passes through to what is under it.
+//!
+//! [Claude] 1.0.8: the text always has the chosen size. When the lines need more
+//! room than the size the user gave the overlay, the window grows (downwards
+//! near the top of the screen, upwards near the bottom, both ways in the
+//! middle) and shrinks back once the room is no longer needed.
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -206,6 +211,12 @@ mod native {
         static MOVING: Cell<bool> = const { Cell::new(false) };
         static LAST_SIGNATURE: Cell<u64> = const { Cell::new(0) };
         static LAST_TOPMOST: Cell<Option<Instant>> = const { Cell::new(None) };
+        /// [Claude] 1.0.8: the size and place the user gave the overlay; the
+        /// window can be taller than this while the lines need the room.
+        static BASE: Cell<Option<RECT>> = const { Cell::new(None) };
+        /// The rectangle the overlay last gave its window, to tell the
+        /// user's moves and resizes apart from its own growing.
+        static LAST_SET: Cell<Option<RECT>> = const { Cell::new(None) };
     }
 
     fn wide(text: &str) -> Vec<u16> {
@@ -513,11 +524,12 @@ mod native {
             return;
         }
         let rect = window_rect(hwnd);
-        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+        let base = follow_user(rect);
         let (settings, finals, partial) = {
             let Ok(mut state) = shared.lock() else { return };
-            state.position = Some([rect.left as f32, rect.top as f32]);
-            state.size = Some([w as f32, h as f32]);
+            // The user's size and place are saved, not the grown window.
+            state.position = Some([base.left as f32, base.top as f32]);
+            state.size = Some([(base.right - base.left) as f32, (base.bottom - base.top) as f32]);
             let (finals, partial) = state.visible_lines();
             (state.settings.clone(), finals, partial)
         };
@@ -557,16 +569,103 @@ mod native {
         format!("{settings:?}").hash(&mut hasher);
         finals.hash(&mut hasher);
         partial.hash(&mut hasher);
-        (w, h, hovered, dpi).hash(&mut hasher);
+        (base.left, base.top, base.right, base.bottom, hovered, dpi).hash(&mut hasher);
         let signature = hasher.finish();
         if !force && visible && LAST_SIGNATURE.with(|cell| cell.get()) == signature {
             return;
         }
         LAST_SIGNATURE.with(|cell| cell.set(signature));
-        unsafe { render(hwnd, w, h, dpi as f32 / 96.0, &settings, &finals, partial.as_deref(), hovered) };
+        let scale = dpi as f32 / 96.0;
+        // While the user moves or resizes it, the window keeps its size.
+        let target = if dragging() {
+            rect
+        } else {
+            let needed = unsafe { needed_height((base.right - base.left) as f32, scale, &settings, &finals, partial.as_deref()) };
+            grown_rect(base, needed)
+        };
+        LAST_SET.with(|cell| cell.set(Some(target)));
+        let origin = POINT { x: target.left, y: target.top };
+        unsafe { render(hwnd, origin, target.right - target.left, target.bottom - target.top, scale, &settings, &finals, partial.as_deref(), hovered) };
         if !visible {
             unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
         }
+    }
+
+    fn same_rect(a: RECT, b: RECT) -> bool {
+        (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom)
+    }
+
+    /// [Claude] 1.0.8: keeps the user's rectangle up to date. A window moved by
+    /// its bar moves the user's rectangle with it; a window resized by the user
+    /// (or by a DPI change) becomes the user's new rectangle.
+    fn follow_user(actual: RECT) -> RECT {
+        let base = match (BASE.with(|c| c.get()), LAST_SET.with(|c| c.get())) {
+            (Some(base), Some(set)) if !same_rect(actual, set) => {
+                let same_size = actual.right - actual.left == set.right - set.left && actual.bottom - actual.top == set.bottom - set.top;
+                if same_size {
+                    let (dx, dy) = (actual.left - set.left, actual.top - set.top);
+                    RECT { left: base.left + dx, top: base.top + dy, right: base.right + dx, bottom: base.bottom + dy }
+                } else {
+                    actual
+                }
+            }
+            (Some(base), Some(_)) => base,
+            _ => actual,
+        };
+        BASE.with(|c| c.set(Some(base)));
+        LAST_SET.with(|c| c.set(Some(actual)));
+        base
+    }
+
+    /// [Claude] 1.0.8: the window for lines that need `needed` pixels of
+    /// height. Up to the user's height it is the user's rectangle. Taller, it
+    /// grows downwards when the overlay is in the top third of its monitor,
+    /// upwards in the bottom third and both ways in the middle, and it stays
+    /// on the monitor's work area (at most as tall as it).
+    fn grown_rect(base: RECT, needed: i32) -> RECT {
+        let base_h = base.bottom - base.top;
+        if needed <= base_h {
+            return base;
+        }
+        let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        let monitor = unsafe { MonitorFromRect(&base, MONITOR_DEFAULTTONEAREST) };
+        if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+            return base;
+        }
+        let work = info.rcWork;
+        let work_h = work.bottom - work.top;
+        let h = needed.min(work_h.max(base_h));
+        let center = (base.top + base.bottom) / 2;
+        let third = work_h / 3;
+        let mut top = if center < work.top + third {
+            base.top
+        } else if center > work.bottom - third {
+            base.bottom - h
+        } else {
+            base.top - (h - base_h) / 2
+        };
+        if top + h > work.bottom {
+            top = work.bottom - h;
+        }
+        if top < work.top {
+            top = work.top;
+        }
+        RECT { left: base.left, top, right: base.right, bottom: top + h }
+    }
+
+    /// [Claude] 1.0.8: the window height the lines need at the chosen text
+    /// size, with the margins and (unlocked) the move bar.
+    unsafe fn needed_height(w: f32, scale: f32, s: &OverlaySettings, finals: &[super::ShownLine], partial: Option<&str>) -> i32 {
+        // Laid out against a bottom edge at 0, the lines go up into negative y.
+        let lines = unsafe { layout_all(w, 0.0, scale, s, finals, partial) };
+        let top = lines.iter().map(|l| l.rect.Y).reduce(f32::min);
+        for line in lines {
+            unsafe { GdipDeletePath(line.path) };
+        }
+        let Some(top) = top else { return 0 };
+        let bar = if s.locked { 0.0 } else { handle_sizes(scale).0 };
+        (-top + 10.0 * scale + bar).ceil() as i32
     }
 
     /// Renders into memory (premultiplied BGRA) without a window; for the preview test.
@@ -602,7 +701,7 @@ mod native {
     }
 
     #[allow(clippy::too_many_arguments)]
-    unsafe fn render(hwnd: HWND, w: i32, h: i32, scale: f32, settings: &OverlaySettings, finals: &[super::ShownLine], partial: Option<&str>, hovered: bool) {
+    unsafe fn render(hwnd: HWND, origin: POINT, w: i32, h: i32, scale: f32, settings: &OverlaySettings, finals: &[super::ShownLine], partial: Option<&str>, hovered: bool) {
         if w <= 0 || h <= 0 {
             return;
         }
@@ -651,9 +750,11 @@ mod native {
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         let size = SIZE { cx: w, cy: h };
-        let origin = POINT { x: 0, y: 0 };
+        let source = POINT { x: 0, y: 0 };
         unsafe {
-            UpdateLayeredWindow(hwnd, screen, std::ptr::null(), &size, memory, &origin, 0, &blend, ULW_ALPHA);
+            // [Claude] 1.0.8: place, size and picture change together, so a
+            // growing overlay never shows a stretched or misplaced frame.
+            UpdateLayeredWindow(hwnd, screen, &origin, &size, memory, &source, 0, &blend, ULW_ALPHA);
             SelectObject(memory, previous);
             DeleteObject(dib);
             DeleteDC(memory);
@@ -767,19 +868,21 @@ mod native {
         }
     }
 
-    unsafe fn draw_lines(graphics: *mut GpGraphics, w: f32, h: f32, scale: f32, s: &OverlaySettings, finals: &[super::ShownLine], partial: Option<&str>) {
+    /// [Claude] 1.0.8: every line laid out at the chosen text size, newest
+    /// (bottom) line first. The caller deletes the paths.
+    unsafe fn layout_all(w: f32, h: f32, scale: f32, s: &OverlaySettings, finals: &[super::ShownLine], partial: Option<&str>) -> Vec<Line> {
         let mut texts: Vec<(String, [u8; 3])> = finals.iter().map(|(t, color)| (t.clone(), color.unwrap_or(s.text_color))).collect();
         if let Some(partial) = partial {
             texts.push((partial.to_owned(), s.live_color));
         }
 
         if texts.is_empty() {
-            return;
+            return Vec::new();
         }
 
         let family = unsafe { font_family(&s.font_family) };
         if family.is_null() {
-            return;
+            return Vec::new();
         }
         let style = (if s.bold { FontStyleBold } else { 0 }) | (if s.italic { FontStyleItalic } else { 0 });
         let mut format = std::ptr::null_mut();
@@ -802,20 +905,27 @@ mod native {
         }
         let spacing_ratio = if em_height > 0 { line_spacing as f32 / em_height as f32 } else { 1.2 };
 
-        // Lay out at the chosen size; when the lines do not fit the window's
-        // height, shrink the text so a small window shows small subtitles.
-        let full_em = (s.text_size * scale).max(6.0);
-        let mut lines = unsafe { layout_lines(&texts, family, style, format, full_em, spacing_ratio, w, h, scale, s.line_spacing) };
-        let needed: f32 = lines.iter().map(|l| l.rect.Height).sum::<f32>() + s.line_spacing * scale * lines.len().saturating_sub(1) as f32;
+        let em = (s.text_size * scale).max(6.0);
+        let lines = unsafe { layout_lines(&texts, family, style, format, em, spacing_ratio, w, h, scale, s.line_spacing) };
+        unsafe {
+            GdipDeleteStringFormat(format);
+            GdipDeleteFontFamily(family);
+        }
+        lines
+    }
+
+    unsafe fn draw_lines(graphics: *mut GpGraphics, w: f32, h: f32, scale: f32, s: &OverlaySettings, finals: &[super::ShownLine], partial: Option<&str>) {
+        // [Claude] 1.0.8: the text is never shrunk. The window grows to fit the
+        // lines; when even the whole screen height is not enough, the oldest
+        // lines that reach past the top are left out (the newest always stays).
+        let mut lines = unsafe { layout_all(w, h, scale, s, finals, partial) };
         // Unlocked, the lines stay clear of the move bar.
         let bar = if s.locked { 0.0 } else { handle_sizes(scale).0 };
-        let room = h - 2.0 * 10.0 * scale - bar;
-        if needed > room && needed > 0.0 {
-            let shrunk = (full_em * room / needed * 0.97).max(8.0);
-            for line in lines.drain(..) {
+        let top_limit = 10.0 * scale + bar;
+        if let Some(cut) = lines.iter().skip(1).position(|l| l.rect.Y < top_limit - 0.5) {
+            for line in lines.drain(cut + 1..) {
                 unsafe { GdipDeletePath(line.path) };
             }
-            lines = unsafe { layout_lines(&texts, family, style, format, shrunk, spacing_ratio, w, h, scale, s.line_spacing) };
         }
 
         let background = argb(s.background_color, s.background_alpha);
@@ -863,10 +973,6 @@ mod native {
                 GdipDeleteBrush(brush as *mut GpBrush);
                 GdipDeletePath(line.path);
             }
-        }
-        unsafe {
-            GdipDeleteStringFormat(format);
-            GdipDeleteFontFamily(family);
         }
     }
 }

@@ -48,7 +48,7 @@ The overlay is the subtitle window that floats over everything, outside Salin's 
 - **Background**: a box behind each line, one box behind all lines, or none, with its colour and opacity.
 - **Outline and shadow**: an edge around the letters and a drop shadow, each with colour and opacity.
 - **Lines**: how many lines are shown, how long each stays, and the gap between them.
-- When the overlay is too small for its lines, the text shrinks to fit.
+- The text always keeps the size you set. When the lines need more room than the overlay has, the overlay grows: downwards when it is near the top of the screen, upwards when it is near the bottom, and both ways when it is in the middle. It goes back to the size you gave it once the room is no longer needed. It never grows past the edge of the screen; if even that is not enough, the oldest lines are left out.
 - Every slider has ‹ › step arrows, a number box (click it, then use the mouse wheel) and ↺ to go back to the default.
 
 ## Transcript and exports

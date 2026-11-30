@@ -908,7 +908,7 @@ impl SalinApp {
                 ui.add_enabled_ui(s.enabled, |ui| {
                     ui.checkbox(&mut s.locked, "Lock position (clicks pass through)");
                     ui.checkbox(&mut s.show_live_line, "Show the line being spoken");
-                    ui.label(RichText::new("Unlocked: drag the bar along its top to move it, the corner grip to resize it; the rest lets clicks through. A small overlay shrinks the text.").size(10.0).color(theme::muted()));
+                    ui.label(RichText::new("Unlocked: drag the bar along its top to move it, the corner grip to resize it; the rest lets clicks through. The text keeps its size; the overlay grows when it needs more room.").size(10.0).color(theme::muted()));
                     controls::slider_percent(ui, &mut s.opacity, "Opacity", "Fades the whole overlay.", d.opacity);
                     if s.opacity < 0.05 {
                         s.opacity = 0.05;
@@ -924,7 +924,7 @@ impl SalinApp {
                         fonts.insert(0, (s.font_family.clone(), s.font_family.clone()));
                     }
                     controls::dropdown_row(ui, "salin_font", "Font", "Any font installed in Windows.", &mut s.font_family, &fonts);
-                    controls::slider_f32(ui, &mut s.text_size, 12.0..=96.0, 1.0, "Size", " pt", "Text size. A small overlay shrinks it to fit.", d.text_size);
+                    controls::slider_f32(ui, &mut s.text_size, 12.0..=96.0, 1.0, "Size", " pt", "Text size. It stays this size; the overlay grows to fit more lines.", d.text_size);
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut s.bold, "Bold");
                         ui.checkbox(&mut s.italic, "Italic");
