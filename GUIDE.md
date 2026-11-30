@@ -60,6 +60,49 @@ The overlay is the subtitle window that floats over everything, outside Salin's 
 
 > Exports are for your own use. Sharing translations of shows you don't own the rights to may break copyright.
 
+## Songs and lyrics
+
+Salin can write out the lyrics of songs and keep them in a song library, so a song it has heard before shows its saved lines in time with it.
+
+### Music switch
+
+In the **Translate** tab, **Music → Song lyrics**:
+
+- **Off**: speech only. Music is ignored.
+- **On**: everything that plays is treated as a song.
+- **Auto**: Salin switches Music mode on by itself while a song plays, and back off for speech. A song already in the library switches it on too.
+
+While Music mode is on, the top bar shows **♪ Music mode** and the song's name, sung lines start with ♪, and speech is not translated. Voice isolation (installed from the Speakers tab) takes the singing out of the music first; without it, songs are written out with the music in, and Auto only switches on for songs already in the library.
+
+### The song library
+
+- Each song is saved as its own file in the `songs` folder, named **Song 1**, **Song 2** and so on until you rename it. Only a fingerprint of the sound is saved, never the sound itself.
+- A new song is kept once it has at least two lines with words and has played for 20 seconds. A song ends after 4 seconds of silence.
+- When a known song plays again, Salin recognises it within a few seconds (from anywhere in it), shows its saved lines on time and hears lines that are not settled yet again when the PC has time.
+- Each line shows the wording heard most often. A line heard the same way twice is **settled** (✓).
+- Lines are saved the way they are shown: in **Automatic** or **Always English** mode, a song in another language is saved in English.
+- A song only learns the part it has heard. If a known song plays on past the part Salin has saved (for example, it was first heard halfway through), the rest is saved as a new song after about 24 seconds.
+
+### Songs tab
+
+- The list shows each song, how many of its lines are settled and how often it was heard.
+- Double-click a song (or ✎) to rename it. Right-click or 🗑 deletes it, and **Undo** brings it back.
+- Double-click a line to fix its wording. Your wording is always shown and never replaced by later hearings; ↺ goes back to the wording heard most often.
+- **Save LRC…** saves timed lyrics for music players; **Save SRT…** saves subtitles timed from the start of the song.
+
+### Get lyrics (Media)
+
+Open a song file under **Media** and press **Get lyrics** in the **Song lyrics** row. Salin reads the whole file in the background, without playing it: it takes the singing out of the music, finds the lines and writes each one out up to three times, keeping the wording that comes up most often. The result goes into the library. If the song is already there, its lines are filled in, and lines you edited are left alone. **Stop** cancels; nothing is saved.
+
+Once the file is in the library:
+
+- **Save beside the file** saves `song.lrc` next to a sound file, or `video.srt` next to a video. If one is already there, Salin asks before replacing it.
+- **Write into the file** puts the lyrics into the file's own tags (MP3, FLAC, M4A, OGG, Opus and AAC), so they travel with it. Only the lyrics change; the file's other tags are kept. The first time, the original is copied to `song.mp3.salin-original`. If that copy is already there from an earlier write, Salin says so and asks first, because no new copy is made.
+
+### Speed of song lyrics
+
+Writing out sung lines live takes about as long as the song on a laptop processor, so lines can come late or be skipped; an NVIDIA graphics card keeps up. **Get lyrics** has no such limit, because it does not need to keep up with the song. The language of a song's lines is worked out once per song, from its first line with words.
+
 ## VoiceID
 
 VoiceID adds the name of the person speaking to each subtitle, for example `Ana: Thank you so much.` It is made for following a group of people, such as the members of an idol group in variety shows and interviews that have no captions.
@@ -287,7 +330,7 @@ Salin remembers the window's size (and whether it was maximized), where the tabs
 ## Privacy and files
 
 - No cloud service is used. The only downloads are the models, each checked before use: the speech model and speech detector, the voiceprint model, and for VoiceID's automatic features the speaker-finding model and the two voice isolation models.
-- Salin's files are in its own folder: `models` (all the models), `settings.json`, and `voiceid` (VoiceID cards).
+- Salin's files are in its own folder: `models` (all the models), `settings.json`, `voiceid` (VoiceID cards) and `songs` (the song library).
 - Uninstalling with `Uninstall-Salin.ps1` keeps the models, settings and VoiceID cards. Add `-RemoveModel` to remove them too.
 
 ## Troubleshooting

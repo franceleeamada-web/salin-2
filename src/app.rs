@@ -1198,7 +1198,7 @@ impl eframe::App for SalinApp {
         if self.voice_page.tick(ctx, &mut self.voice_store, &mut self.voice_settings, keys) {
             self.save_voice_store();
         }
-        self.songs.tick(self.voice_page.media_file());
+        self.songs.tick(ctx, self.voice_page.media_file());
         if self.songs.busy() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }

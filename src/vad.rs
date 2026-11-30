@@ -30,7 +30,12 @@ pub struct SileroVad {
 
 impl SileroVad {
     pub fn load(path: &Path) -> Result<Self, String> {
-        let mut builder = Session::builder().map_err(|error| format!("could not set up ONNX Runtime: {error}"))?;
+        // [Claude] 1.0.6: the model is tiny (one thread is plenty, as Silero
+        // recommends), and ONNX Runtime's threads must not keep spinning
+        // after each 32 ms chunk while Whisper works.
+        let builder = Session::builder().map_err(|error| format!("could not set up ONNX Runtime: {error}"))?;
+        let builder = builder.with_intra_threads(1).map_err(|error| format!("could not set up ONNX Runtime: {error}"))?;
+        let mut builder = builder.with_intra_op_spinning(false).map_err(|error| format!("could not set up ONNX Runtime: {error}"))?;
         let session = builder.commit_from_file(path).map_err(|error| format!("could not load the speech detector: {error}"))?;
         Ok(Self { session, state: vec![0.0; STATE], context: vec![0.0; CONTEXT] })
     }

@@ -266,6 +266,11 @@ pub(crate) struct LanguageCache {
     checked_at: Option<Instant>,
     /// Manual mode: the chosen language never needs re-detection.
     fixed: bool,
+    /// [Claude] 1.0.6: the sung lines' language is known for this song.
+    /// Finding it is a second Whisper pass (it took about as long as the
+    /// line itself on the CPU), so it is found once a song, from the first
+    /// line with words.
+    lyrics_found: bool,
 }
 
 impl LanguageCache {
@@ -275,6 +280,7 @@ impl LanguageCache {
             code: matches!(mode, TranslationMode::Manual).then(|| manual_language.to_owned()),
             checked_at: None,
             fixed: matches!(mode, TranslationMode::Manual),
+            lyrics_found: false,
         }
     }
 
@@ -441,6 +447,8 @@ struct MusicWorker {
     vad_path: PathBuf,
     reported: Vec<String>,
     label: Option<Label>,
+    /// [Claude] 1.0.6: the tracker's song serial the language was found for.
+    song_serial: u64,
 }
 
 impl MusicWorker {
@@ -466,6 +474,7 @@ impl MusicWorker {
             vad_path,
             reported: Vec::new(),
             label: None,
+            song_serial: 0,
         }
     }
 
@@ -525,6 +534,11 @@ impl MusicWorker {
             self.set_active(want, events);
         }
         let shows = if switch == MusicSwitch::Off { Vec::new() } else { self.tracker.tick(&self.history, self.active, self.stream_start) };
+        if self.tracker.serial != self.song_serial {
+            // Another song: its language is found again.
+            self.song_serial = self.tracker.serial;
+            self.language.lyrics_found = false;
+        }
         if self.active {
             self.separate(events);
         }
@@ -583,6 +597,10 @@ impl MusicWorker {
                 Ok((start, voices)) => {
                     if start != self.expected {
                         // Fell behind and the sound in between is gone.
+                        if start > self.expected && self.expected > 0 {
+                            let lost = (start - self.expected) as f32 / SAMPLE_RATE as f32;
+                            let _ = events.send(UiEvent::Status(format!("Lyrics fell behind; {lost:.0} s of the song were not written out")));
+                        }
                         self.new_splitter(start, events);
                     }
                     self.expected = start + voices.len() as u64;
@@ -614,18 +632,28 @@ impl MusicWorker {
                 let _ = events.send(UiEvent::Status("Loading Whisper Large-v3 for lyrics".to_owned()));
                 let mut parameters = WhisperContextParameters::default();
                 parameters.use_gpu(cfg!(feature = "cuda"));
-                match WhisperContext::new_with_params(&path, parameters).map_err(|e| e.to_string()).and_then(|c| c.create_state().map_err(|e| e.to_string())) {
-                    Ok(state) => self.whisper = Some(state),
-                    Err(error) => self.report(format!("Whisper Large-v3 could not be loaded for lyrics, so the model in use writes them: {error}"), events),
-                }
-                let _ = events.send(UiEvent::Status("Listening to PC audio".to_owned()));
+                let status = match WhisperContext::new_with_params(&path, parameters).map_err(|e| e.to_string()).and_then(|c| c.create_state().map_err(|e| e.to_string())) {
+                    Ok(mut state) => {
+                        warm_up(&mut state, threads);
+                        self.whisper = Some(state);
+                        "Listening to PC audio · lyrics by Whisper Large-v3"
+                    }
+                    Err(error) => {
+                        self.report(format!("Whisper Large-v3 could not be loaded for lyrics, so the model in use writes them: {error}"), events);
+                        "Listening to PC audio"
+                    }
+                };
+                let _ = events.send(UiEvent::Status(status.to_owned()));
             }
         }
         let state = match self.whisper.as_mut() {
             Some(state) => state,
             None => main,
         };
+        let debug_found = self.language.lyrics_found;
+        let debug_started = Instant::now();
         let lines = transcribe(state, voices, mode, &mut self.language, threads, false, true, events)?;
+        eprintln!("DEBUG lyric {:.1} s of sound: {:.1} s, language known before {debug_found}, serial {}, history end {:.1}", voices.len() as f32 / SAMPLE_RATE as f32, debug_started.elapsed().as_secs_f32(), self.tracker.serial, self.history.end() as f32 / SAMPLE_RATE as f32);
         Ok(lines.join(" "))
     }
 
@@ -661,6 +689,7 @@ pub fn run_translation_worker(
     let mut state = context.create_state().context("could not create the Whisper translation state")?;
     let backend = if use_gpu { "NVIDIA CUDA" } else { "CPU" };
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
+    warm_up(&mut state, threads);
     let _ = events.send(UiEvent::EngineReady { backend: backend.to_owned() });
 
     // [Claude] 1.0.5: Silero VAD finds the speech; without it Salin listens
@@ -673,11 +702,7 @@ pub fn run_translation_worker(
         }
     };
     let mut ready = VecDeque::<Phrase>::new();
-    let mut language = LanguageCache {
-        code: matches!(mode, TranslationMode::Manual).then(|| manual_language.clone()),
-        checked_at: None,
-        fixed: matches!(mode, TranslationMode::Manual),
-    };
+    let mut language = LanguageCache::for_mode(mode, &manual_language);
     // Measured processing time per second of audio; drives the live line.
     let mut speed_ratio = 1.0_f32;
     let mut last_partial = Instant::now();
@@ -728,7 +753,15 @@ pub fn run_translation_worker(
                 let to = from + phrase.samples.len() as u64;
                 if music.tracker.wants(from, to) {
                     let started = Instant::now();
-                    let text = music.lyric(&phrase.samples, &mut state, mode, threads, &events)?;
+                    // [Claude] 1.0.6: one line Whisper could not write out
+                    // is reported and skipped; listening goes on.
+                    let text = match music.lyric(&phrase.samples, &mut state, mode, threads, &events) {
+                        Ok(text) => text,
+                        Err(error) => {
+                            music.report(format!("A sung line could not be written out and was skipped: {error:#}"), &events);
+                            continue;
+                        }
+                    };
                     let seconds = phrase.samples.len() as f32 / SAMPLE_RATE as f32;
                     speed_ratio = started.elapsed().as_secs_f32() / seconds.max(0.5);
                     music.tracker.heard(from, to, text.clone());
@@ -744,14 +777,27 @@ pub fn run_translation_worker(
                 continue;
             }
             // Nothing waiting: hear a saved line again that is not settled yet.
-            if let Some(retake) = music.tracker.next_retake(&music.history) {
-                if let Some(sound) = music.history.range(retake.from, retake.to) {
+            // [Claude] 1.0.6: only when it is done before the next saved
+            // line is due, so saved lines are never shown late for it.
+            if let Some(retake) = music.tracker.next_retake(&music.history, speed_ratio) {
+                // A second of sound on both sides, cut off again after the
+                // singing is separated (block edges are less reliable).
+                let from = retake.from.saturating_sub(music::VOCAL_MARGIN as u64).max(music.history.start());
+                let to = (retake.to + music::VOCAL_MARGIN as u64).min(music.history.end());
+                if let Some(sound) = music.history.range(from, to) {
+                    let (a, b) = ((retake.from - from) as usize, (retake.to - from) as usize);
                     let voices = match music.isolator.as_mut().map(|isolator| isolator.block(&sound)) {
-                        Some(Ok(voices)) => voices,
-                        Some(Err(_)) | None => sound,
+                        Some(Ok(voices)) => voices[a..b.min(voices.len())].to_vec(),
+                        Some(Err(error)) => {
+                            music.report(format!("A saved line was heard again with the music in, because the singing could not be separated: {error}"), &events);
+                            sound[a..b].to_vec()
+                        }
+                        None => sound[a..b].to_vec(),
                     };
-                    let text = music.lyric(&voices, &mut state, mode, threads, &events)?;
-                    music.tracker.retake_done(&retake, text);
+                    match music.lyric(&voices, &mut state, mode, threads, &events) {
+                        Ok(text) => music.tracker.retake_done(&retake, text),
+                        Err(error) => music.report(format!("A saved line could not be heard again: {error:#}"), &events),
+                    }
                 }
                 continue;
             }
@@ -831,6 +877,11 @@ pub(crate) struct Decode {
     pub beam: bool,
     /// Whisper's full 30 s window instead of one fitted to the sound.
     pub full_window: bool,
+    /// [Claude] 1.0.6: Whisper decodes again at higher temperatures when a
+    /// result looks unsure (up to 6 decodes). Off for live sung lines: the
+    /// library's agreement between takes does that job, and the retries made
+    /// a line take several times as long as the song.
+    pub fallback: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -848,7 +899,9 @@ fn transcribe(
     // translates noticeably better, and the full window; live lines stay
     // greedy and short for speed.
     let gpu = cfg!(feature = "cuda") && !partial;
-    decode(state, audio, mode, language, threads, Decode { partial, lyrics, beam: gpu, full_window: gpu }, events)
+    // [Claude] 1.0.6: live sung lines are not decoded again at higher
+    // temperatures either (Get lyrics still is).
+    decode(state, audio, mode, language, threads, Decode { partial, lyrics, beam: gpu, full_window: gpu, fallback: !partial && !lyrics }, events)
 }
 
 /// One Whisper pass over a phrase, with the given decoding.
@@ -874,9 +927,8 @@ pub(crate) fn decode(
     // Automatic mode: let Whisper detect the language inside the same pass
     // when the cached language is missing or old, instead of a separate
     // detection pass on every window.
-    // [Claude] 1.0.6: songs switch languages often, so each sung line is
-    // checked.
-    let detect = matches!(mode, TranslationMode::AutoNonEnglish) && !partial && (language.is_stale() || lyrics);
+    // [Claude] 1.0.6: sung lines: once for each song (see lyrics_found).
+    let detect = matches!(mode, TranslationMode::AutoNonEnglish) && !partial && if lyrics { !language.lyrics_found || language.code.is_none() } else { language.is_stale() };
     let code = if detect { None } else { language.code.clone() };
     let translate = match mode {
         TranslationMode::AlwaysEnglish => true,
@@ -909,13 +961,20 @@ pub(crate) fn decode(
         // lines use the short window on the GPU too, so they come sooner).
         params.set_audio_ctx(audio_context_for(audio.len()));
     }
+    if !how.fallback {
+        params.set_temperature_inc(0.0);
+    }
     if partial {
         params.set_max_tokens(64);
-        params.set_temperature_inc(0.0);
     } else if lyrics {
         // [Claude] 1.0.6: no one sings more than a few words a second; this
         // stops a loop (and its retries) from running on for a minute.
         params.set_max_tokens(lyric_token_limit(audio.len()));
+        // SAFETY: the callback only reads the tokens and writes the logits
+        // whisper.cpp hands it, and needs no user data.
+        unsafe {
+            params.set_filter_logits_callback(Some(stop_lyric_loops));
+        }
     }
     state.full(params, audio).context("Whisper could not transcribe this audio")?;
 
@@ -944,7 +1003,80 @@ pub(crate) fn decode(
             }
         }
     }
+    if detect && lyrics && !lines.is_empty() {
+        language.lyrics_found = true;
+    }
     Ok(lines)
+}
+
+/// [Claude] 1.0.6: Whisper's logits filter for sung lines. When the words so
+/// far end in a run of the same 1 to 8 tokens said LOOP_REPEATS times, only
+/// "end of text" is left possible, so a loop stops at once instead of
+/// running on to the token limit (on the CPU a loop made one line take
+/// several times as long as the song). clean_lyric keeps one copy.
+unsafe extern "C" fn stop_lyric_loops(
+    ctx: *mut whisper_rs::whisper_rs_sys::whisper_context,
+    _state: *mut whisper_rs::whisper_rs_sys::whisper_state,
+    tokens: *const whisper_rs::whisper_rs_sys::whisper_token_data,
+    n_tokens: std::os::raw::c_int,
+    logits: *mut f32,
+    _user_data: *mut std::os::raw::c_void,
+) {
+    if ctx.is_null() || tokens.is_null() || logits.is_null() || n_tokens < LOOP_REPEATS as i32 {
+        return;
+    }
+    // SAFETY: whisper.cpp passes n_tokens token entries and a logits array
+    // of n_vocab entries, valid for the length of this call.
+    unsafe {
+        let ids: Vec<i32> = std::slice::from_raw_parts(tokens, n_tokens as usize).iter().map(|t| t.id).collect();
+        if !ends_in_loop(&ids) {
+            return;
+        }
+        let n_vocab = whisper_rs::whisper_rs_sys::whisper_n_vocab(ctx);
+        let eot = whisper_rs::whisper_rs_sys::whisper_token_eot(ctx);
+        let logits = std::slice::from_raw_parts_mut(logits, n_vocab.max(0) as usize);
+        for (id, logit) in logits.iter_mut().enumerate() {
+            if id as i32 != eot {
+                *logit = f32::NEG_INFINITY;
+            }
+        }
+    }
+}
+
+/// The tokens end in the same 1 to 8 tokens repeated LOOP_REPEATS times.
+fn ends_in_loop(ids: &[i32]) -> bool {
+    (1..=8).any(|n| {
+        if ids.len() < n * LOOP_REPEATS {
+            return false;
+        }
+        let tail = &ids[ids.len() - n..];
+        (1..LOOP_REPEATS).all(|k| &ids[ids.len() - (k + 1) * n..ids.len() - k * n] == tail)
+    })
+}
+
+/// [Claude] 1.0.6: one tiny pass when a Whisper state is made. whisper.cpp
+/// finds the language before it applies the call's encoder size, so a new
+/// state's first language check encoded a whole 30 s window (about 20 s on
+/// the CPU). After this pass it uses a short one. A failure here is not
+/// reported: the first real pass meets the same problem and reports it.
+pub(crate) fn warm_up(state: &mut whisper_rs::WhisperState, threads: usize) {
+    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+    params.set_n_threads(threads as i32);
+    params.set_language(Some("en"));
+    params.set_no_context(true);
+    params.set_no_timestamps(true);
+    params.set_single_segment(true);
+    params.set_print_special(false);
+    params.set_print_progress(false);
+    params.set_print_realtime(false);
+    params.set_print_timestamps(false);
+    params.set_audio_ctx(audio_context_for(SAMPLE_RATE * 4));
+    params.set_max_tokens(1);
+    params.set_temperature_inc(0.0);
+    let silence = vec![0.0_f32; MIN_WHISPER_AUDIO];
+    if state.full(params, &silence).is_err() {
+        // See above: the first real pass reports it.
+    }
 }
 
 /// Whisper's encoder covers 30 s in 1500 positions (50 per second).
@@ -1271,6 +1403,71 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// [Claude] 1.0.6: what makes a live sung line slow. Times each part
+    /// separately on a real song: isolation per live block, then each live
+    /// line decoded from the live (5 s block) voices and from the whole-song
+    /// voices, with and without Whisper's retries and language detection.
+    /// SALIN_TEST_MODEL, SALIN_TEST_MODELS, SALIN_TEST_SONG as for
+    /// music_mode_live_twice.
+    #[test]
+    #[ignore]
+    fn music_line_speed_parts() {
+        let model = std::env::var("SALIN_TEST_MODEL").expect("SALIN_TEST_MODEL");
+        let models = PathBuf::from(std::env::var("SALIN_TEST_MODELS").expect("SALIN_TEST_MODELS"));
+        let wav = std::fs::read(std::env::var("SALIN_TEST_SONG").expect("SALIN_TEST_SONG")).unwrap();
+        let data_at = wav.windows(4).position(|w| w == b"data").unwrap() + 8;
+        let song: Vec<f32> = wav[data_at..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]]) as f32 / 32768.0).collect();
+        let mut isolator = VoiceIsolator::load(&models.join(model::ISOLATION_VOCALS.file), &models.join(model::ISOLATION_MUSIC.file)).unwrap();
+        // Live: 5 s blocks as Music mode makes them.
+        let mut history = music::History::default();
+        history.push(&song);
+        let mut stream = VocalStream::starting_at(0);
+        let mut live = Vec::new();
+        loop {
+            let t = Instant::now();
+            let Some(block) = stream.next_block(&history, Some(&mut isolator)) else { break };
+            let (_, voices) = block.unwrap();
+            println!("live isolation block: {:.2} s", t.elapsed().as_secs_f32());
+            live.extend(voices);
+        }
+        let t = Instant::now();
+        let whole = isolator.isolate(&song, &AtomicBool::new(false), &mut |_| {}).unwrap();
+        println!("whole isolation: {:.2} s for {:.1} s", t.elapsed().as_secs_f32(), song.len() as f32 / SAMPLE_RATE as f32);
+        let mut splitter = PhraseSplitter::for_lyrics(Some(SileroVad::load(&models.join(model::VAD.file)).unwrap()));
+        let mut phrases = VecDeque::new();
+        splitter.push(&live, &mut phrases);
+        splitter.flush(&mut phrases);
+        let context = WhisperContext::new_with_params(&model, WhisperContextParameters::default()).unwrap();
+        let mut state = context.create_state().unwrap();
+        let threads: usize = std::env::var("SALIN_TEST_THREADS").ok().and_then(|t| t.parse().ok()).unwrap_or_else(|| std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8));
+        let t = Instant::now();
+        warm_up(&mut state, threads);
+        println!("warm-up {:.1} s, {threads} threads", t.elapsed().as_secs_f32());
+        let (events, _unused) = std::sync::mpsc::channel();
+        for phrase in phrases {
+            let a = phrase.start_sample as usize;
+            let b = (a + phrase.samples.len()).min(whole.len());
+            if lyrics_rms(&live[a..b]) < VOICE_RMS {
+                continue;
+            }
+            println!("line {:.1}-{:.1} s", a as f32 / SAMPLE_RATE as f32, b as f32 / SAMPLE_RATE as f32);
+            for (name, sound) in [("live", &live[a..b]), ("whole", &whole[a..b])] {
+                for (mode, lang) in [(TranslationMode::AutoNonEnglish, ""), (TranslationMode::Manual, "en"), (TranslationMode::Manual, "en")] {
+                    let mut language = LanguageCache::for_mode(mode, lang);
+                    let how = Decode { partial: false, lyrics: true, beam: false, full_window: false, fallback: false };
+                    let t = Instant::now();
+                    let text = decode(&mut state, sound, mode, &mut language, threads, how, &events).unwrap().join(" ");
+                    let tokens: i32 = state.as_iter().map(|s| s.n_tokens()).sum();
+                    println!("  {name:5} language {:4}: {:5.1} s {tokens:3} tokens  {text}", if lang.is_empty() { "auto" } else { lang }, t.elapsed().as_secs_f32());
+                }
+            }
+        }
+    }
+
+    fn lyrics_rms(samples: &[f32]) -> f32 {
+        (samples.iter().map(|s| s * s).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+    }
+
     #[test]
     fn stock_phrases_and_markers_are_removed() {
         assert_eq!(clean_text("[BLANK_AUDIO]"), None);
@@ -1288,6 +1485,14 @@ mod tests {
         assert_eq!(clean_lyric(&[line; 18].join(" ")), Some(line.to_owned()), "a line looped over and over is kept once");
         assert_eq!(clean_lyric(&[line; 2].join(" ")), Some([line; 2].join(" ")), "a line sung twice stays");
         assert_eq!(clean_text("♪ I walk alone ♪"), Some("♪ I walk alone ♪".to_owned()), "speech lines are unchanged");
+    }
+
+    #[test]
+    fn token_loops_are_seen() {
+        assert!(ends_in_loop(&[1, 2, 3, 7, 8, 7, 8, 7, 8, 7, 8]));
+        assert!(ends_in_loop(&[5, 5, 5, 5]));
+        assert!(!ends_in_loop(&[1, 2, 3, 7, 8, 7, 8, 7, 8]), "three times is still singing");
+        assert!(!ends_in_loop(&[1, 2, 3, 4, 5, 6, 7, 8, 9]));
     }
 
     #[test]

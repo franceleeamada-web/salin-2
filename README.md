@@ -1,8 +1,15 @@
-# Salin 1.0.5
+# Salin 1.0.6
 
 A standalone Windows desktop app that listens to PC playback audio (YouTube, videos, anything your PC plays) and shows live English subtitles over your screen, translated locally. With VoiceID, each line can start with the name of the person speaking.
 
 **Full user guide:** [GUIDE.md](GUIDE.md), also built into the app (Guide tab). It covers every feature and grows with each new one.
+
+## 1.0.6: song lyrics
+
+- **Music switch** (Translate tab → Music → Song lyrics): **Off**, **On** or **Auto** (switches on by itself while a song plays). In Music mode the singing is taken out of the music, written out line by line (lines start with ♪), and speech is not translated.
+- **Song library** (new **Songs** tab): every song heard is kept as "Song N" with its lines and a fingerprint (never the sound). A song heard again is recognised within a few seconds and its saved lines are shown in time; each line keeps the wording heard most often, and lines you fix by hand are never replaced. Rename, delete with Undo, save LRC or SRT.
+- **Get lyrics** under Media: reads a whole song file in the background and saves its lyrics to the library; **Save beside the file** (.lrc/.srt) or **Write into the file** (lyrics tag of MP3, FLAC, M4A, OGG, Opus, AAC; the original is kept as a copy, and only the lyrics change).
+- Live sung lines are written out about 4 times faster than in the first test build (one language check per song instead of per line, no blurred edges between separated blocks, no retries on live lines), and a long line no longer hides the end of a song or the start of the next.
 
 ## 1.0.5: better translation, fewer made-up lines
 

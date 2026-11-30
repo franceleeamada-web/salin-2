@@ -25,6 +25,9 @@ enum JobMessage {
     /// The file open under Media is (or is not) a song in the library:
     /// its number and where the file starts in it.
     Matched(PathBuf, Option<(u64, f64)>),
+    /// [Claude] 1.0.6: Write into the file finished (it runs off the UI
+    /// thread, so a big file does not freeze the window).
+    Written(PathBuf, Result<songs::Written, String>),
 }
 
 struct Running {
@@ -36,16 +39,21 @@ struct Running {
 
 /// What a click on the lyrics row asks for after a question.
 #[derive(Clone)]
-struct Replace {
-    path: PathBuf,
-    text: String,
+enum Confirm {
+    /// Save beside the file over a file already there.
+    Replace { path: PathBuf, text: String },
+    /// Write into a file whose original was already copied by an earlier
+    /// write: no new copy is made.
+    Write { path: PathBuf, text: String },
 }
 
 pub struct SongsPage {
     pub library: Arc<Mutex<Library>>,
     selected: Option<u64>,
     renaming: Option<(u64, String)>,
-    editing: Option<(u64, usize, String)>,
+    /// [Claude] 1.0.6: the song and the line's start and end (a line's
+    /// place in the list can change while it is edited; its times do not).
+    editing: Option<(u64, f64, f64, String)>,
     /// Deleted songs, newest last (Undo).
     deleted: Vec<Song>,
     message: Option<(String, Color32)>,
@@ -56,7 +64,15 @@ pub struct SongsPage {
     /// The file under Media, and the song it is in the library (if any).
     file: Option<PathBuf>,
     file_song: Option<(u64, f64)>,
-    confirm: Option<Replace>,
+    confirm: Option<Confirm>,
+    /// Writing lyrics into this file now.
+    writing: Option<PathBuf>,
+    /// A Save LRC/SRT asked for while the library was locked: the save
+    /// window opens after the lock is let go, so live listening never
+    /// waits on it. (name, extension, text)
+    pending_export: Option<(String, &'static str, String)>,
+    /// Background work asks the window to redraw when it sends something.
+    ctx: Option<egui::Context>,
 }
 
 impl SongsPage {
@@ -77,6 +93,9 @@ impl SongsPage {
             file: None,
             file_song: None,
             confirm: None,
+            writing: None,
+            pending_export: None,
+            ctx: None,
         }
     }
 
@@ -90,7 +109,8 @@ impl SongsPage {
     }
 
     /// Finished background work; called every frame.
-    pub fn tick(&mut self, media: Option<(PathBuf, Arc<Vec<f32>>)>) {
+    pub fn tick(&mut self, ctx: &egui::Context, media: Option<(PathBuf, Arc<Vec<f32>>)>) {
+        self.ctx = Some(ctx.clone());
         while let Ok(message) = self.rx.try_recv() {
             match message {
                 JobMessage::Progress(stage, p) => {
@@ -124,6 +144,23 @@ impl SongsPage {
                         self.file_song = found;
                     }
                 }
+                JobMessage::Written(path, result) => {
+                    self.writing = None;
+                    let mine = self.file.as_deref() == Some(path.as_path());
+                    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let text = match result {
+                        Ok(written) => match written.backup {
+                            Some(backup) => (format!("Lyrics written into {name}. The original was kept as {}.", backup.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), GOOD),
+                            None => (format!("Lyrics written into {name}. The copy of the original from the first time is still kept beside it."), GOOD),
+                        },
+                        Err(error) => (format!("Nothing was written into {name}: {error}"), BAD),
+                    };
+                    if mine {
+                        self.media_message = Some(text);
+                    } else {
+                        self.message = Some(text);
+                    }
+                }
             }
         }
         // A new file under Media: is it a song already in the library?
@@ -136,11 +173,16 @@ impl SongsPage {
             if let Some((path, samples)) = media {
                 let library = self.library.clone();
                 let tx = self.tx.clone();
-                let _ = thread::Builder::new().name("salin-song-match".to_owned()).spawn(move || {
+                let ctx = ctx.clone();
+                let spawned = thread::Builder::new().name("salin-song-match".to_owned()).spawn(move || {
                     let prints = songs::fingerprint_all(&samples);
                     let found = library.lock().ok().and_then(|l| l.find(&prints, None)).map(|f| (f.id, f.offset as f64 * songs::FRAME_SECONDS));
                     let _ = tx.send(JobMessage::Matched(path, found));
+                    ctx.request_repaint();
                 });
+                if let Err(error) = spawned {
+                    self.media_message = Some((format!("Could not check whether this file is in the song library: {error}"), BAD));
+                }
             }
         }
     }
@@ -150,12 +192,20 @@ impl SongsPage {
         let tx = self.tx.clone();
         let flag = cancel.clone();
         let job_path = path.clone();
+        let ctx = self.ctx.clone();
         let spawned = thread::Builder::new().name("salin-get-lyrics".to_owned()).spawn(move || {
             let progress_tx = tx.clone();
+            let repaint = |ctx: &Option<egui::Context>| {
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint();
+                }
+            };
             let result = lyrics::run(job, &flag, &mut |stage, p| {
                 let _ = progress_tx.send(JobMessage::Progress(stage.to_owned(), p));
+                repaint(&ctx);
             });
             let _ = tx.send(JobMessage::Done(job_path, result));
+            repaint(&ctx);
         });
         match spawned {
             Ok(_) => {
@@ -204,8 +254,8 @@ impl SongsPage {
             ui.label(RichText::new(status).size(11.0).color(theme::muted()));
         });
         if let Some((id, offset)) = self.file_song {
-            let lyrics = self.library.lock().ok().and_then(|l| l.get(id).map(|s| (s.to_lrc(-offset), s.to_srt(-offset), s.lyric_lines().count())));
-            if let Some((lrc, srt, lines)) = lyrics {
+            let lyrics = self.library.lock().ok().and_then(|l| l.get(id).map(|s| (s.to_lrc(-offset), s.to_srt(-offset), s.to_lrc_lines(-offset), s.lyric_lines().count())));
+            if let Some((lrc, srt, tag_text, lines)) = lyrics {
                 let beside = songs::beside_path(&path);
                 let beside_name = beside.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let text = if songs::extension(&beside) == "lrc" { lrc.clone() } else { srt };
@@ -214,7 +264,7 @@ impl SongsPage {
                     let has = lines > 0;
                     if ui.add_enabled(has, egui::Button::new("Save beside the file")).on_hover_text(format!("Saves the lyrics as {beside_name} next to the file. Your file is not changed.")).clicked() {
                         if beside.exists() {
-                            self.confirm = Some(Replace { path: beside.clone(), text: text.clone() });
+                            self.confirm = Some(Confirm::Replace { path: beside.clone(), text: text.clone() });
                         } else {
                             self.save_beside(&beside, &text);
                         }
@@ -225,34 +275,74 @@ impl SongsPage {
                     } else {
                         "Only MP3, FLAC, M4A, OGG, Opus and AAC files can hold lyrics; use Save beside the file.".to_owned()
                     };
-                    if ui.add_enabled(has && taggable, egui::Button::new("Write into the file")).on_hover_text(&hint).on_disabled_hover_text(&hint).clicked() {
-                        self.media_message = Some(match songs::write_into_file(&path, &lrc) {
-                            Ok(written) => match written.backup {
-                                Some(backup) => (format!("Lyrics written into the file. The original was kept as {}.", backup.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), GOOD),
-                                None => ("Lyrics written into the file. The original copy from the first time is still kept beside it.".to_owned(), GOOD),
-                            },
-                            Err(error) => (format!("Nothing was written into the file: {error}"), BAD),
-                        });
+                    let writing = self.writing.is_some();
+                    if writing {
+                        ui.add(egui::Spinner::new().size(12.0));
+                    }
+                    if ui.add_enabled(has && taggable && !writing, egui::Button::new("Write into the file")).on_hover_text(&hint).on_disabled_hover_text(&hint).clicked() {
+                        if songs::backup_path(&path).exists() {
+                            self.confirm = Some(Confirm::Write { path: path.clone(), text: tag_text.clone() });
+                        } else {
+                            self.write_into(path.clone(), tag_text.clone());
+                        }
                     }
                 });
             }
         }
-        if let Some(replace) = self.confirm.clone() {
-            ui.horizontal_wrapped(|ui| {
-                let name = replace.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                ui.label(RichText::new(format!("{name} is already there. Replace it?")).size(11.0).color(Color32::from_rgb(232, 196, 136)));
-                if ui.button("Replace").clicked() {
-                    self.confirm = None;
-                    self.save_beside(&replace.path, &replace.text);
-                }
-                if ui.button("Keep it").clicked() {
-                    self.confirm = None;
-                    self.media_message = Some((format!("{name} was left as it was."), theme::muted()));
-                }
-            });
+        match self.confirm.clone() {
+            Some(Confirm::Replace { path: target, text }) => {
+                ui.horizontal_wrapped(|ui| {
+                    let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    ui.label(RichText::new(format!("{name} is already there. Replace it?")).size(11.0).color(Color32::from_rgb(232, 196, 136)));
+                    if ui.button("Replace").clicked() {
+                        self.confirm = None;
+                        self.save_beside(&target, &text);
+                    }
+                    if ui.button("Keep it").clicked() {
+                        self.confirm = None;
+                        self.media_message = Some((format!("{name} was left as it was."), theme::muted()));
+                    }
+                });
+            }
+            Some(Confirm::Write { path: target, text }) => {
+                ui.horizontal_wrapped(|ui| {
+                    let copy = songs::backup_path(&target).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    ui.label(RichText::new(format!("{copy} from an earlier write is still there, so no new copy is made: the file is changed in place. Write the lyrics?")).size(11.0).color(Color32::from_rgb(232, 196, 136)));
+                    if ui.button("Write").clicked() {
+                        self.confirm = None;
+                        self.write_into(target.clone(), text.clone());
+                    }
+                    if ui.button("Cancel").clicked() {
+                        self.confirm = None;
+                        self.media_message = Some(("Nothing was written into the file.".to_owned(), theme::muted()));
+                    }
+                });
+            }
+            None => {}
         }
         if let Some((text, color)) = &self.media_message {
             ui.label(RichText::new(text).size(11.0).color(*color));
+        }
+    }
+
+    /// Writes the lyrics into the file's tag in the background.
+    fn write_into(&mut self, path: PathBuf, text: String) {
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        let target = path.clone();
+        let spawned = thread::Builder::new().name("salin-write-lyrics".to_owned()).spawn(move || {
+            let result = songs::write_into_file(&target, &text);
+            let _ = tx.send(JobMessage::Written(target, result));
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        });
+        match spawned {
+            Ok(_) => {
+                self.writing = Some(path);
+                self.media_message = None;
+            }
+            Err(error) => self.media_message = Some((format!("Nothing was written into the file: could not start: {error}"), BAD)),
         }
     }
 
@@ -272,6 +362,16 @@ impl SongsPage {
 
     /// The Songs tab.
     pub fn songs_tab(&mut self, ui: &mut egui::Ui) {
+        self.ctx = Some(ui.ctx().clone());
+        self.songs_tab_locked(ui);
+        // [Claude] 1.0.6: the save window waits for Franz; the library is
+        // not locked meanwhile, so live listening goes on.
+        if let Some((name, extension, text)) = self.pending_export.take() {
+            self.export(&name, extension, &text);
+        }
+    }
+
+    fn songs_tab_locked(&mut self, ui: &mut egui::Ui) {
         let library = self.library.clone();
         let Ok(mut library) = library.lock() else {
             ui.label(RichText::new("The song library is unavailable.").color(BAD));
@@ -291,10 +391,14 @@ impl SongsPage {
                 ui.label(RichText::new(format!("Deleted {name}.")).size(11.0).color(theme::muted()));
                 if ui.button("Undo").clicked() {
                     if let Some(song) = self.deleted.pop() {
-                        let id = song.id;
+                        let before: Vec<u64> = library.songs.iter().map(|s| s.id).collect();
                         match library.restore(song) {
-                            Ok(()) => self.selected = Some(id),
-                            Err(error) => self.message = Some((format!("{name} could not be brought back: {error}"), BAD)),
+                            Ok(()) => self.selected = library.songs.iter().map(|s| s.id).find(|id| !before.contains(id)),
+                            Err((song, error)) => {
+                                // Kept for another try.
+                                self.deleted.push(song);
+                                self.message = Some((format!("{name} could not be brought back: {error}"), BAD));
+                            }
                         }
                     }
                 }
@@ -417,17 +521,20 @@ impl SongsPage {
             ui.spacing_mut().item_spacing.x = 4.0;
             let has = song.lyric_lines().count() > 0;
             if ui.add_enabled(has, egui::Button::new("Save LRC…")).on_hover_text("Timed lyrics for music players").clicked() {
-                self.export(&song.name, "lrc", &song.to_lrc(0.0));
+                self.pending_export = Some((song.name.clone(), "lrc", song.to_lrc(0.0)));
             }
             if ui.add_enabled(has, egui::Button::new("Save SRT…")).on_hover_text("Subtitles, timed from the start of the song").clicked() {
-                self.export(&song.name, "srt", &song.to_srt(0.0));
+                self.pending_export = Some((song.name.clone(), "srt", song.to_srt(0.0)));
             }
         });
         ui.label(RichText::new("Each line shows the wording heard most often. ✓: heard the same way twice (settled). Double-click a line to fix it; your wording is never changed by later hearings.").size(10.0).color(theme::muted()));
         ui.add_space(4.0);
         let mut save = false;
-        for (i, line) in song.lines.iter().enumerate() {
+        let mut lost_edit = false;
+        for line in song.lines.iter() {
             let best = line.best().trim().to_owned();
+            let (start, end) = (line.start, line.end);
+            let same = move |l: &&mut songs::Line| l.start == start && l.end == end;
             if best.is_empty() && line.edited.is_none() {
                 continue;
             }
@@ -436,18 +543,21 @@ impl SongsPage {
                 ui.label(RichText::new(format!("{}:{:04.1}", (at / 60.0) as u32, at % 60.0)).monospace().size(10.0).color(theme::muted()));
                 let mark = if line.edited.is_some() { "✎" } else if line.settled() { "✓" } else { "·" };
                 ui.label(RichText::new(mark).size(11.0).color(if line.settled() { GOOD } else { theme::muted() }));
-                if self.editing.as_ref().is_some_and(|(s, l, _)| *s == id && *l == i) {
-                    let mut text = self.editing.as_ref().map(|(_, _, t)| t.clone()).unwrap_or_default();
+                if self.editing.as_ref().is_some_and(|(s, a, b, _)| *s == id && *a == start && *b == end) {
+                    let mut text = self.editing.as_ref().map(|(_, _, _, t)| t.clone()).unwrap_or_default();
                     let done = controls::rename_box(ui, None, &mut text);
-                    self.editing = Some((id, i, text.clone()));
+                    self.editing = Some((id, start, end, text.clone()));
                     match done {
                         Some(true) => {
-                            if let Some(line) = library.get_mut(id).and_then(|s| s.lines.get_mut(i)) {
-                                let text = text.trim().to_owned();
-                                line.edited = (!text.is_empty() || !line.takes.is_empty()).then_some(text);
+                            match library.get_mut(id).and_then(|s| s.lines.iter_mut().find(same)) {
+                                Some(line) => {
+                                    let text = text.trim().to_owned();
+                                    line.edited = (!text.is_empty() || !line.takes.is_empty()).then_some(text);
+                                    save = true;
+                                }
+                                None => lost_edit = true,
                             }
                             self.editing = None;
-                            save = true;
                         }
                         Some(false) => self.editing = None,
                         None => {}
@@ -457,19 +567,25 @@ impl SongsPage {
                     let hover = format!("Heard as (newest first):\n{}", takes.join("\n"));
                     let response = ui.add(egui::Label::new(RichText::new(&best).size(12.0)).sense(egui::Sense::click())).on_hover_text(hover);
                     if response.double_clicked() {
-                        self.editing = Some((id, i, best.clone()));
+                        self.editing = Some((id, start, end, best.clone()));
                     }
                     if line.edited.is_some() && ui.small_button("↺").on_hover_text("Go back to the wording heard most often").clicked() {
-                        if let Some(line) = library.get_mut(id).and_then(|s| s.lines.get_mut(i)) {
-                            line.edited = None;
+                        match library.get_mut(id).and_then(|s| s.lines.iter_mut().find(same)) {
+                            Some(line) => {
+                                line.edited = None;
+                                save = true;
+                            }
+                            None => lost_edit = true,
                         }
-                        save = true;
                     }
                 }
             });
         }
         if save {
             self.save(library, id);
+        }
+        if lost_edit {
+            self.message = Some(("That line is no longer in the song (it was joined with another while you were editing), so the change was not made.".to_owned(), BAD));
         }
     }
 

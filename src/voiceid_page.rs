@@ -686,13 +686,13 @@ impl VoiceIdPage {
         changed
     }
 
-    /// [Claude] 1.0.1: deletes VoiceID's temporary files (call after the
-    /// player has shut down).
     /// [Claude] 1.0.6: the file open under Media and its sound (16 kHz mono).
     pub fn media_file(&self) -> Option<(PathBuf, Arc<Vec<f32>>)> {
         self.media.as_ref().map(|m| (m.path.clone(), m.samples.clone()))
     }
 
+    /// [Claude] 1.0.1: deletes VoiceID's temporary files (call after the
+    /// player has shut down).
     pub fn cleanup(&mut self) {
         self.finder.delete_preview();
     }

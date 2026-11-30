@@ -34,7 +34,11 @@ pub struct VoiceIsolator {
 }
 
 fn load_session(path: &Path, what: &str) -> Result<Session, String> {
-    let mut builder = Session::builder().map_err(|error| format!("could not set up ONNX Runtime: {error}"))?;
+    // [Claude] 1.0.6: ONNX Runtime's threads keep spinning after each run by
+    // default, taking the processor from Whisper right after them (live
+    // Music mode runs isolation and Whisper one after the other).
+    let builder = Session::builder().map_err(|error| format!("could not set up ONNX Runtime: {error}"))?;
+    let mut builder = builder.with_intra_op_spinning(false).map_err(|error| format!("could not set up ONNX Runtime: {error}"))?;
     builder.commit_from_file(path).map_err(|error| format!("could not load the {what}: {error}"))
 }
 

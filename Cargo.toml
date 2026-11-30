@@ -23,7 +23,7 @@ sha2 = "0.10"
 # needs extra DLLs beside salin.exe that the current Cargo layout does not copy.
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "download-binaries", "tls-native", "api-27"] }
 rustfft = "6.2"
-whisper-rs = "0.16.0"
+whisper-rs = { version = "0.16.0", features = ["raw-api"] }
 lofty = "0.25.5"
 
 [target.'cfg(windows)'.dependencies]

@@ -27,7 +27,7 @@ use whisper_rs::{WhisperContext, WhisperContextParameters};
 pub const PASSES: usize = 3;
 
 fn pass_decoding(pass: usize, gpu: bool) -> (Decode, bool) {
-    let d = |beam, full_window| Decode { partial: false, lyrics: true, beam, full_window };
+    let d = |beam, full_window| Decode { partial: false, lyrics: true, beam, full_window, fallback: true };
     match (pass, gpu) {
         (0, true) => (d(true, true), false),
         (1, true) => (d(false, false), false),
@@ -144,6 +144,7 @@ pub fn run(job: Job, cancel: &AtomicBool, progress: &mut dyn FnMut(&str, f32)) -
     let context = WhisperContext::new_with_params(&job.model_path, parameters).map_err(|e| format!("could not load {}: {e}", job.model_name))?;
     let mut state = context.create_state().map_err(|e| format!("could not set up {}: {e}", job.model_name))?;
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).clamp(2, 8);
+    engine::warm_up(&mut state, threads);
     let mut language = LanguageCache::for_mode(job.mode, &job.manual_language);
     // Language notes go nowhere here; the lines carry the text.
     let (events, _unused) = std::sync::mpsc::channel::<UiEvent>();

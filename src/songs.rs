@@ -331,7 +331,13 @@ impl Song {
 
     /// Timed lyrics (LRC) for players; offset moves every line (seconds).
     pub fn to_lrc(&self, offset: f64) -> String {
-        let mut out = format!("[ti:{}]\n[re:Salin {}]\n", self.name, env!("CARGO_PKG_VERSION"));
+        format!("[ti:{}]\n[re:Salin {}]\n{}", self.name, env!("CARGO_PKG_VERSION"), self.to_lrc_lines(offset))
+    }
+
+    /// [Claude] 1.0.6: the timed lines only, for a song file's own lyrics
+    /// tag (its title and maker are the file's, not "Song N" and Salin).
+    pub fn to_lrc_lines(&self, offset: f64) -> String {
+        let mut out = String::new();
         for line in self.lyric_lines() {
             let t = (line.start + offset).max(0.0);
             let centis = (t * 100.0).round() as u64;
@@ -423,6 +429,10 @@ pub struct Library {
     index: HashMap<u32, Vec<(u64, u32)>>,
     /// Files that could not be read when the library was loaded.
     pub problems: Vec<String>,
+    /// [Claude] 1.0.6: the next song number. It only goes up, so a new song
+    /// never takes the number (and file) of a deleted one that Undo may
+    /// bring back.
+    next_id: u64,
 }
 
 fn now_unix() -> u64 {
@@ -431,7 +441,7 @@ fn now_unix() -> u64 {
 
 impl Library {
     pub fn empty(folder: PathBuf) -> Self {
-        Self { folder, songs: Vec::new(), index: HashMap::new(), problems: Vec::new() }
+        Self { folder, songs: Vec::new(), index: HashMap::new(), problems: Vec::new(), next_id: 1 }
     }
 
     /// Reads every song file in the folder. A file that cannot be read is
@@ -446,8 +456,16 @@ impl Library {
                 return library;
             }
         };
-        let mut paths: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
+        let all: Vec<PathBuf> = entries.filter_map(|e| e.ok().map(|e| e.path())).collect();
+        // Every song-N file counts, damaged or left out too.
+        for path in &all {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if let Some(n) = name.strip_prefix("song-").and_then(|rest| rest.split('.').next()).and_then(|n| n.parse::<u64>().ok()) {
+                library.next_id = library.next_id.max(n + 1);
+            }
+        }
+        let mut paths: Vec<PathBuf> = all
+            .into_iter()
             .filter(|p| {
                 let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 name.starts_with("song-") && name.ends_with(".json") && !name.contains(".damaged")
@@ -496,7 +514,7 @@ impl Library {
 
     /// A new, empty song named "Song N" (not saved until it has something).
     pub fn create(&mut self) -> u64 {
-        let id = self.songs.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+        let id = self.new_id();
         let mut number = id;
         while self.songs.iter().any(|s| s.name == format!("Song {number}")) {
             number += 1;
@@ -535,16 +553,33 @@ impl Library {
         Ok(song)
     }
 
-    /// Puts a deleted song back (Undo) and saves it.
-    pub fn restore(&mut self, song: Song) -> Result<(), String> {
-        let id = song.id;
-        if self.get(id).is_some() {
-            return Err("a song with that number is already back".to_owned());
+    fn new_id(&mut self) -> u64 {
+        let id = self.next_id.max(self.songs.iter().map(|s| s.id).max().unwrap_or(0) + 1);
+        self.next_id = id + 1;
+        id
+    }
+
+    /// Puts a deleted song back (Undo) and saves it. A song whose number is
+    /// taken meanwhile gets a new number. When it cannot be saved it is
+    /// taken out again and handed back, so Undo can keep it.
+    pub fn restore(&mut self, mut song: Song) -> Result<(), (Song, String)> {
+        if self.get(song.id).is_some() {
+            song.id = self.new_id();
         }
+        let id = song.id;
+        self.next_id = self.next_id.max(id + 1);
         self.songs.push(song);
         self.songs.sort_by_key(|s| s.id);
         self.reindex();
-        self.save(id)
+        match self.save(id) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let at = self.songs.iter().position(|s| s.id == id).unwrap_or_else(|| unreachable!());
+                let song = self.songs.remove(at);
+                self.reindex();
+                Err((song, error))
+            }
+        }
     }
 
     fn reindex(&mut self) {
@@ -592,6 +627,13 @@ impl Library {
     /// Which song (and where in it) a heard fingerprint is; skip leaves one
     /// song out.
     pub fn find(&self, heard: &[Print], skip: Option<u64>) -> Option<Found> {
+        self.find_near(heard, skip, None)
+    }
+
+    /// [Claude] 1.0.6: like find, but for the song near (id, offset) the
+    /// place nearest that offset is taken among the strong ones, so a
+    /// chorus sung twice does not jump to its other copy.
+    pub fn find_near(&self, heard: &[Print], skip: Option<u64>, near: Option<(u64, i64)>) -> Option<Found> {
         let mut counts: HashMap<(u64, i64), usize> = HashMap::new();
         for &(hash, frame) in heard {
             if let Some(hits) = self.index.get(&hash) {
@@ -610,6 +652,19 @@ impl Library {
             let entry = best.entry(id).or_insert(Found { id, offset, score: 0 });
             if score > entry.score || (score == entry.score && counts.get(&(id, offset)) > counts.get(&(id, entry.offset))) {
                 *entry = Found { id, offset, score };
+            }
+        }
+        if let Some((id, expected)) = near {
+            if let Some(top) = best.get(&id).copied() {
+                let pick = counts
+                    .keys()
+                    .filter(|k| k.0 == id)
+                    .map(|&(_, offset)| (offset, (-1..=1).map(|d| counts.get(&(id, offset + d)).copied().unwrap_or(0)).sum::<usize>()))
+                    .filter(|&(_, score)| score >= MIN_SCORE && score * 2 >= top.score)
+                    .min_by_key(|&(offset, score)| ((offset - expected).abs(), std::cmp::Reverse(score)));
+                if let Some((offset, _)) = pick {
+                    best.insert(id, Found { id, offset, score: top.score });
+                }
             }
         }
         let mut ranked: Vec<Found> = best.into_values().collect();
@@ -654,9 +709,6 @@ pub fn backup_path(media: &Path) -> PathBuf {
 /// copied to song.mp3.salin-original first, unless a copy is already there
 /// (the oldest original is the one kept).
 pub fn write_into_file(media: &Path, lrc: &str) -> Result<Written, String> {
-    use lofty::config::WriteOptions;
-    use lofty::file::{AudioFile, TaggedFileExt};
-    use lofty::tag::{ItemKey, Tag, TagType};
     if !TAGGABLE.contains(&extension(media).as_str()) {
         return Err("lyrics can only be written into MP3, FLAC, M4A, OGG, Opus and AAC files".to_owned());
     }
@@ -667,20 +719,7 @@ pub fn write_into_file(media: &Path, lrc: &str) -> Result<Written, String> {
         fs::copy(media, &backup).map_err(|e| format!("the original could not be copied, so nothing was written: {e}"))?;
         Some(backup)
     };
-    let result = (|| {
-        let mut tagged = lofty::read_from_path(media).map_err(|e| format!("the file's tags could not be read: {e}"))?;
-        let kind = tagged.primary_tag_type();
-        if tagged.primary_tag_mut().is_none() {
-            tagged.insert_tag(Tag::new(kind));
-        }
-        let tag = tagged.primary_tag_mut().ok_or_else(|| "the file has no place for tags".to_owned())?;
-        let key = if kind == TagType::Id3v2 { ItemKey::UnsyncLyrics } else { ItemKey::Lyrics };
-        tag.remove_key(key.clone());
-        if !tag.insert_text(key, lrc.to_owned()) {
-            return Err("this kind of file does not take lyrics".to_owned());
-        }
-        tagged.save_to_path(media, WriteOptions::default()).map_err(|e| format!("the lyrics could not be written: {e}"))
-    })();
+    let result = write_lyrics_tag(media, lrc);
     match result {
         Ok(()) => Ok(Written { backup: made_backup }),
         Err(error) => {
@@ -690,6 +729,59 @@ pub fn write_into_file(media: &Path, lrc: &str) -> Result<Written, String> {
             }
             Err(error)
         }
+    }
+}
+
+/// [Claude] 1.0.6: only the file's own main tag is rewritten, and only its
+/// lyrics change: everything else in it (pictures, unknown frames) is kept,
+/// and the file's other tags are not touched. The lyrics are read back
+/// afterwards, so a file that silently dropped them is reported.
+fn write_lyrics_tag(media: &Path, lyrics: &str) -> Result<(), String> {
+    use lofty::config::{ParseOptions, WriteOptions};
+    use lofty::file::{AudioFile, FileType, TaggedFileExt};
+    use lofty::tag::{ItemKey, MergeTag, SplitTag, TagExt};
+
+    fn put<T>(tag: T, key: ItemKey, lyrics: &str) -> Result<T, String>
+    where
+        T: SplitTag,
+        <T as SplitTag>::Remainder: MergeTag<Merged = T>,
+    {
+        let (rest, mut generic) = tag.split_tag();
+        generic.remove_key(key.clone());
+        if !generic.insert_text(key, lyrics.to_owned()) {
+            return Err("this kind of file does not take lyrics".to_owned());
+        }
+        Ok(rest.merge_tag(generic))
+    }
+
+    fn read_error(e: impl std::fmt::Display) -> String {
+        format!("the file's tags could not be read: {e}")
+    }
+    let kind = lofty::probe::Probe::open(media)
+        .map_err(read_error)?
+        .guess_file_type()
+        .map_err(read_error)?
+        .file_type()
+        .ok_or_else(|| "the kind of file could not be told".to_owned())?;
+    let open = || fs::File::open(media).map_err(|e| format!("the file could not be opened: {e}"));
+    let parse = ParseOptions::new();
+    let write = WriteOptions::default();
+    let key = if matches!(kind, FileType::Mpeg | FileType::Aac) { ItemKey::UnsyncLyrics } else { ItemKey::Lyrics };
+    let saved = match kind {
+        FileType::Mpeg => put(lofty::mpeg::MpegFile::read_from(&mut open()?, parse).map_err(read_error)?.id3v2().cloned().unwrap_or_default(), key.clone(), lyrics)?.save_to_path(media, write),
+        FileType::Aac => put(lofty::aac::AacFile::read_from(&mut open()?, parse).map_err(read_error)?.id3v2().cloned().unwrap_or_default(), key.clone(), lyrics)?.save_to_path(media, write),
+        FileType::Flac => put(lofty::flac::FlacFile::read_from(&mut open()?, parse).map_err(read_error)?.vorbis_comments().cloned().unwrap_or_default(), key.clone(), lyrics)?.save_to_path(media, write),
+        FileType::Vorbis => put(lofty::ogg::VorbisFile::read_from(&mut open()?, parse).map_err(read_error)?.vorbis_comments().clone(), key.clone(), lyrics)?.save_to_path(media, write),
+        FileType::Opus => put(lofty::ogg::OpusFile::read_from(&mut open()?, parse).map_err(read_error)?.vorbis_comments().clone(), key.clone(), lyrics)?.save_to_path(media, write),
+        FileType::Mp4 => put(lofty::mp4::Mp4File::read_from(&mut open()?, parse).map_err(read_error)?.ilst().cloned().unwrap_or_default(), key.clone(), lyrics)?.save_to_path(media, write),
+        _ => return Err("lyrics can only be written into MP3, FLAC, M4A, OGG, Opus and AAC files".to_owned()),
+    };
+    saved.map_err(|e| format!("the lyrics could not be written: {e}"))?;
+    let back = lofty::read_from_path(media).map_err(read_error)?;
+    if back.tags().iter().any(|tag| tag.get_string(key.clone()) == Some(lyrics)) {
+        Ok(())
+    } else {
+        Err("the file was saved, but the lyrics could not be read back from it".to_owned())
     }
 }
 
@@ -734,7 +826,7 @@ pub(crate) mod tests {
             .collect()
     }
 
-    fn library_with(songs: &[(u64, &[f32])]) -> Library {
+    pub(crate) fn library_with(songs: &[(u64, &[f32])]) -> Library {
         let mut library = Library::empty(PathBuf::from("unused"));
         for (seed, samples) in songs {
             let id = library.create();
@@ -874,6 +966,106 @@ pub(crate) mod tests {
         assert!(!dir.join("song-1.json").exists());
         loaded.restore(song).unwrap();
         assert!(dir.join("song-1.json").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// [Claude] 1.0.6: a new song never takes a deleted song's number, so
+    /// Undo brings the deleted one back next to it.
+    #[test]
+    fn undo_after_a_new_song_keeps_both() {
+        let dir = std::env::temp_dir().join(format!("salin-songs-undo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mut library = Library::empty(dir.clone());
+        for text in ["one", "two"] {
+            let id = library.create();
+            library.get_mut(id).unwrap().add_take(1.0, 3.0, text.to_owned());
+            library.save(id).unwrap();
+        }
+        let deleted = library.delete(2).unwrap();
+        let new = library.create();
+        assert_ne!(new, 2, "the deleted song's number is not reused");
+        library.get_mut(new).unwrap().add_take(1.0, 3.0, "three".to_owned());
+        library.save(new).unwrap();
+        library.restore(deleted).map_err(|e| e.1).unwrap();
+        assert_eq!(library.songs.len(), 3);
+        assert_eq!(library.get(2).unwrap().lines[0].best(), "two");
+        assert!(dir.join("song-2.json").exists() && dir.join(format!("song-{new}.json")).exists());
+        // Loading counts every song file, so numbers keep going up.
+        let mut loaded = Library::load(dir.clone());
+        let gone = loaded.delete(new).unwrap();
+        assert!(loaded.create() > new);
+        // A restore that cannot be saved hands the song back.
+        loaded.folder = dir.join("missing").join("\0bad");
+        let _ = fs::write(dir.join("missing"), "a file where the folder should be");
+        let back = loaded.restore(gone);
+        assert!(back.is_err(), "saving under a file must fail");
+        assert_eq!(back.err().map(|e| e.0.lines[0].best().to_owned()), Some("three".to_owned()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// [Claude] 1.0.6: a part sung twice matches in both places; near the
+    /// expected place, that place is taken.
+    #[test]
+    fn a_repeated_part_is_found_near_where_it_was_expected() {
+        let chorus = music(10.0, 5);
+        let mut song = music(10.0, 6);
+        song.extend_from_slice(&chorus);
+        song.extend(music(10.0, 7));
+        song.extend_from_slice(&chorus);
+        song.extend(music(10.0, 8));
+        let library = library_with(&[(1, &song)]);
+        let clip = &chorus[SAMPLE_RATE..9 * SAMPLE_RATE];
+        let heard = fingerprint_all(clip);
+        for expected in [11.0, 31.0] {
+            let found = library.find_near(&heard, None, Some((1, frame_at(expected)))).expect("found");
+            let place = found.offset as f64 * FRAME_SECONDS;
+            assert!((place - expected).abs() < 0.2, "expected {expected}, found {place:.2}");
+        }
+    }
+
+    /// [Claude] 1.0.6: writing lyrics into a file changes only its lyrics:
+    /// the title and an unknown private frame stay, and the tag holds the
+    /// timed lines without Salin's [ti:]/[re:] lines.
+    #[test]
+    fn lyrics_go_into_the_tag_and_the_rest_stays() {
+        let dir = std::env::temp_dir().join(format!("salin-songs-tag-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // An MP3: an ID3v2.3 tag with a title and a PRIV frame, then frames
+        // of silence (MPEG-1 Layer III, 128 kbps, 44.1 kHz).
+        let frame = |id: &[u8; 4], data: &[u8]| {
+            let mut f = id.to_vec();
+            f.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            f.extend_from_slice(&[0, 0]);
+            f.extend_from_slice(data);
+            f
+        };
+        let mut frames = frame(b"TIT2", b"\0Keep me");
+        frames.extend(frame(b"PRIV", b"salin.test\0\x01\x02\x03"));
+        let size = frames.len() as u32;
+        let mut mp3 = b"ID3\x03\x00\x00".to_vec();
+        mp3.extend_from_slice(&[(size >> 21) as u8 & 0x7f, (size >> 14) as u8 & 0x7f, (size >> 7) as u8 & 0x7f, size as u8 & 0x7f]);
+        mp3.extend(frames);
+        for _ in 0..20 {
+            let mut audio = vec![0xFF, 0xFB, 0x90, 0x00];
+            audio.resize(417, 0);
+            mp3.extend(audio);
+        }
+        let path = dir.join("song.mp3");
+        fs::write(&path, &mp3).unwrap();
+        let mut song = Song { name: "Song 9".to_owned(), ..Song::default() };
+        song.add_take(1.0, 3.0, "Hello there".to_owned());
+        let text = song.to_lrc_lines(0.0);
+        assert!(!text.contains("[ti:") && !text.contains("[re:"));
+        let written = write_into_file(&path, &text).unwrap();
+        assert!(written.backup.is_some_and(|b| b.exists()));
+        let bytes = fs::read(&path).unwrap();
+        let has = |needle: &[u8]| bytes.windows(needle.len()).any(|w| w == needle);
+        assert!(has(b"Keep me"), "the title stays");
+        assert!(has(b"PRIV") && has(b"salin.test"), "the unknown frame stays");
+        assert!(has(b"USLT") && has(b"Hello there"), "the lyrics are in");
+        // A second write keeps the first original.
+        assert!(write_into_file(&path, &text).unwrap().backup.is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 
